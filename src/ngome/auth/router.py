@@ -94,7 +94,9 @@ async def google(
 @router.post("/refresh")
 async def refresh(body: RefreshRequest, session: SessionDep, settings: SettingsDep) -> TokenPair:
     try:
-        tokens = await service.refresh_tokens(session, settings, body.refresh_token)
+        tokens = await service.refresh_tokens(
+            session, settings, body.refresh_token, body.next_refresh_token
+        )
     except service.InvalidRefreshTokenError:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Sign in again") from None
     return _token_pair(tokens)
