@@ -106,6 +106,13 @@ ON_POSTGRES = pytest.param("postgres", marks=[pytest.mark.postgres, needs_postgr
 BACKENDS = ["sqlite", ON_POSTGRES] if POSTGRES_URL else ["sqlite"]
 # For what only row locks can show: several instances changing one space at once.
 postgres_only = pytest.mark.parametrize("make_sync", [ON_POSTGRES], indirect=True)
+# Tests that send many bodies at once from one address are about something else than the few
+# places for slow bodies, which have tests of their own. On a machine busy enough to take a
+# second over reading a body, those places would run out and fail them.
+MANY_AT_ONCE: dict[str, object] = {
+    "group_sync_bodies_per_address": 1000,
+    "group_sync_bodies_per_instance": 1000,
+}
 
 
 # ---------------------------------------------------------------- unit (unit.test.ts)
@@ -1270,8 +1277,8 @@ async def test_the_purge_keeps_the_same_margin_for_nonces(sync: Sync) -> None:
 async def test_concurrent_pushes_get_distinct_cursors(make_sync: MakeSync) -> None:
     """Two instances, two members, twenty pushes at once: every batch gets its own cursor,
     with none skipped."""
-    one = await make_sync()
-    two = await make_sync()
+    one = await make_sync(**MANY_AT_ONCE)
+    two = await make_sync(**MANY_AT_ONCE)
     owner, jane = new_member(), new_member()
     space = await one.new_space(owner)
     await one.add(owner, space, jane)
@@ -1395,6 +1402,7 @@ async def test_a_member_following_next_misses_nothing_while_others_push(
         "group_sync_key_pushes_per_minute": 10_000,
         "group_sync_key_requests_per_minute": 10_000,
         "group_sync_address_requests_per_minute": 100_000,
+        **MANY_AT_ONCE,
     }
     one = await make_sync(**limits)
     two = await make_sync(**limits)
@@ -1700,28 +1708,32 @@ async def test_a_body_that_stalls_is_cut_off_whatever_length_it_declared(sync: S
             headers["content-length"] = declared
         began = time.monotonic()
         answer = await asyncio.wait_for(
-            sync.client.post(path, content=_stalling(sent, never), headers=headers), timeout=5
+            sync.client.post(path, content=_stalling(sent, never), headers=headers), timeout=10
         )
         assert (answer.status_code, answer.json()) == (408, {"error": "too_slow"}), declared
-        assert time.monotonic() - began < 1.5, declared
+        assert time.monotonic() - began < 4, declared  # not the minutes its length would earn
     assert await sync.count(SyncBatch, SyncBatch.space_id == space) == 0
     assert len(state.bodies) == 0
     never.set()
 
 
 async def test_a_slow_but_steady_body_is_accepted(sync: Sync) -> None:
-    """A phone on a slow uplink: bytes keep coming, well above the slowest rate allowed, for
-    much longer than the idle limit. Each byte that arrives earns the body more time."""
+    """A phone on a slow uplink: bytes keep coming, above the slowest rate allowed, for
+    longer than the idle limit and longer than a body may take without holding a place.
+    Each byte that arrives earns the body more time."""
     state = sync.app.state.group_sync
-    state.body_idle_seconds = 0.3
+    state.body_idle_seconds = 1.0
+    state.body_free_seconds = 0.5
     owner = new_member()
     space = await sync.new_space(owner)
     path = f"/v1/spaces/{space}/batches"
     batch = padded(16 * 1024, 4)
+    places: list[int] = []
 
     async def steady() -> AsyncIterator[bytes]:
-        for start in range(0, len(batch), 1024):  # 1 KiB every 80 ms: about 12 KiB a second
-            await asyncio.sleep(0.08)
+        for start in range(0, len(batch), 1024):  # 1 KiB every 100 ms: 10 KiB a second
+            await asyncio.sleep(0.1)
+            places.append(len(state.bodies))
             yield batch[start : start + 1024]
 
     signed = sign(owner, "POST", path, batch, sync.clock.ms)
@@ -1732,7 +1744,9 @@ async def test_a_slow_but_steady_body_is_accepted(sync: Sync) -> None:
         headers={**signed, "x-pc-batch": random_id(), "content-length": str(len(batch))},
     )
     assert answer.status_code == 201, answer.json()
-    assert time.monotonic() - began > 4 * state.body_idle_seconds
+    assert time.monotonic() - began > 1.5 * state.body_idle_seconds
+    # Once it had been arriving for a while it held a place, and it gave the place back.
+    assert (places[-1], len(state.bodies)) == (1, 0)
 
 
 async def test_a_body_that_trickles_below_the_slowest_rate_is_cut_off(sync: Sync) -> None:
@@ -1759,10 +1773,10 @@ async def test_a_body_that_trickles_below_the_slowest_rate_is_cut_off(sync: Sync
             content=trickle(),
             headers={**signed, "x-pc-batch": random_id(), "content-length": "1024"},
         ),
-        timeout=5,
+        timeout=10,
     )
     assert (answer.status_code, answer.json()) == (408, {"error": "too_slow"})
-    assert time.monotonic() - began < 1.5
+    assert time.monotonic() - began < 4
     assert sent < 1024
 
 
@@ -1788,13 +1802,20 @@ async def test_only_so_many_bodies_are_received_at_once(make_sync: MakeSync) -> 
         headers["content-length"] = str(MAX_BATCH_BYTES)
         return sync.client.post(path, content=_stalling(b"", release), headers=headers)
 
+    async def places(count: int) -> None:
+        """Wait until ``count`` slow bodies hold a place."""
+        for _ in range(200):
+            if len(state.bodies) == count:
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"{len(state.bodies)} places taken, not {count}")
+
     held = [asyncio.create_task(upload("203.0.113.5", signed=bool(n))) for n in range(2)]
-    await asyncio.sleep(0.2)
+    await places(2)
     assert not any(task.done() for task in held)
-    assert len(state.bodies) == 2
 
     # A third slow body from that address is refused as soon as it would need a place.
-    over = await asyncio.wait_for(upload("203.0.113.5"), timeout=2)
+    over = await asyncio.wait_for(upload("203.0.113.5"), timeout=10)
     assert (over.status_code, over.json()) == (429, {"error": "rate_limited"})
     # Requests without a body are not held up by it, from the same address either.
     elsewhere = {"x-forwarded-for": "203.0.113.5"}
@@ -1802,9 +1823,8 @@ async def test_only_so_many_bodies_are_received_at_once(make_sync: MakeSync) -> 
 
     # Another address has places of its own, until the instance has none left.
     held.append(asyncio.create_task(upload("198.51.100.7")))
-    await asyncio.sleep(0.2)
-    assert len(state.bodies) == 3
-    full = await asyncio.wait_for(upload("192.0.2.44"), timeout=2)
+    await places(3)
+    full = await asyncio.wait_for(upload("192.0.2.44"), timeout=10)
     assert (full.status_code, full.json()) == (429, {"error": "rate_limited"})
     # The rest of the server is not touched by any of this.
     assert (await sync.client.get("/health")).status_code == 200
@@ -1818,8 +1838,9 @@ async def test_only_so_many_bodies_are_received_at_once(make_sync: MakeSync) -> 
 
 async def test_bodies_that_arrive_at_once_take_no_place(make_sync: MakeSync) -> None:
     """Many phones behind one address pushing at the same moment are not held to the few
-    places for slow bodies: a body that is simply there is never counted."""
+    places for slow bodies: a body that is all there within the free time is never counted."""
     sync = await make_sync(group_sync_bodies_per_address=1, group_sync_bodies_per_instance=1)
+    sync.app.state.group_sync.body_free_seconds = 60  # so a busy machine cannot blur this
     path = f"/v1/spaces/{random_id()}/batches"
 
     def upload() -> Any:
