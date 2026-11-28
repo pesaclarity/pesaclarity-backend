@@ -46,7 +46,7 @@ To run everything in containers instead: `docker compose up --build`.
 | `GET /health`, `GET /health/ready` | Liveness and database readiness |
 | `POST /v1/auth/email/start`, `POST /v1/auth/email/verify` | Email sign-in with a one-time code |
 | `POST /v1/auth/google` | Google sign-in (Play Store build; off unless enabled with client ids) |
-| `POST /v1/auth/refresh` | Rotate tokens; reusing an old refresh token signs that device out |
+| `POST /v1/auth/refresh` | Rotate tokens; reusing an old refresh token signs that device out. The app may name the token to rotate to (`next_refresh_token`), so it can ask again when our answer never reaches it (see below) |
 | `POST /v1/auth/sign-out` | Sign this device out |
 | `GET /v1/auth/devices`, `DELETE /v1/auth/devices/{id}` | Device list and remote sign-out |
 | `GET /v1/account`, `DELETE /v1/account` | What we hold, and immediate deletion of all of it |
@@ -64,6 +64,15 @@ To run everything in containers instead: `docker compose up --build`.
 | `GET /admin/installs.csv`, `/admin/adoption.csv`, `/admin/monthly.csv` | The dashboard's tables as CSV, exactly as shown: small cells are `<10` or `hidden`, never the stored count. Each needs a second factor from the last 10 minutes |
 
 Access tokens last 10 minutes; refresh tokens rotate on every use and expire after 30 days. The vault keeps the newest 10 backups per account, up to 256 MiB in total.
+
+A refresh whose answer is lost would leave the phone holding a used token, and its next refresh would sign it out: the app was closed for an update, the phone lost signal, or a starting instance answered after the app stopped waiting. So the app makes the next refresh token itself (`next_refresh_token`: 43 to 128 URL-safe characters, 32 random bytes, saved on the phone before it asks) and the server rotates to that one. Sent again with the same two tokens, the refresh gets the same answer, only while all of this holds:
+
+- the second token is the one the first was rotated to, on the same device;
+- it has not been used (once the phone has moved on, the pair is dead) and has not expired;
+- the first was rotated less than `NGOME_REFRESH_REPEAT_WINDOW_HOURS` ago (168, a week: time for the phone to be opened again after an update);
+- the answer was repeated at most `NGOME_REFRESH_REPEAT_LIMIT` times (5; 0 turns repeats off).
+
+A repeat issues no new refresh token. Only whoever holds both tokens can ask, and the second one alone already works as the device's session, so a repeat adds no more than five 10-minute access tokens for that holder, within the week. Any other second use of a token, such as a stolen older one with or without a guess at the next, still signs the device out and is recorded as `refresh_reuse` (`auth.refresh_reuse` in the logs; a repeat logs `auth.refresh_repeated`). Apps that send no `next_refresh_token` get a token made here, as before, and cannot ask again.
 
 Google sign-in is off by default. To turn it on, set `NGOME_GOOGLE_SIGN_IN_ENABLED=true` and list the accepted OAuth client ids in `NGOME_GOOGLE_CLIENT_IDS`. ID tokens are checked against Google's published signing keys (cached, and refetched when Google rotates them), plus audience, issuer and expiry. Only the token's subject is kept, as a keyed hash.
 

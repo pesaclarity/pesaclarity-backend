@@ -48,6 +48,21 @@ class Settings(BaseSettings):
     )
     access_token_ttl_seconds: int = Field(default=600, ge=60, le=3600)
     refresh_token_ttl_days: int = Field(default=30, ge=1, le=180)
+    refresh_repeat_limit: int = Field(
+        default=5,
+        ge=0,
+        le=20,
+        description="How many times a refresh whose answer never reached the phone is "
+        "answered again, when the phone names the token it was rotated to. 0 turns it off: "
+        "every second use of a refresh token then signs the device out.",
+    )
+    refresh_repeat_window_hours: int = Field(
+        default=168,
+        ge=1,
+        le=720,
+        description="How long after a refresh it can be answered again (see "
+        "refresh_repeat_limit). Later, a second use signs the device out as before.",
+    )
 
     otp_length: int = Field(default=6, ge=6, le=8)
     otp_ttl_seconds: int = Field(default=300, ge=60, le=900)

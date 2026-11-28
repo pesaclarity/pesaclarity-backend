@@ -30,6 +30,11 @@ class GoogleSignInRequest(BaseModel):
 
 class RefreshRequest(BaseModel):
     refresh_token: str = Field(min_length=1, max_length=256)
+    # The token the app rotates to, made on the phone: at least the 32 random bytes of ours,
+    # URL-safe. Lets the app ask again when our answer never reached it.
+    next_refresh_token: str | None = Field(
+        default=None, min_length=43, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"
+    )
 
 
 class TokenPair(BaseModel):

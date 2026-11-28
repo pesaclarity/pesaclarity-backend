@@ -1,3 +1,6 @@
+import asyncio
+import secrets
+from datetime import timedelta
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -7,9 +10,14 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy import select
 
-from ngome.auth import providers
-from ngome.auth.models import Account, AuthEvent, AuthEventKind
+from ngome.auth import providers, service
+from ngome.auth.models import Account, AuthEvent, AuthEventKind, Device, RefreshToken
+from ngome.core.config import Settings
+from ngome.core.security import hash_refresh_token, utcnow
+from ngome.db.migrate import upgrade_to_head
+from ngome.db.session import create_engine, create_sessionmaker
 from tests.conftest import EMAIL, OTHER_EMAIL, FakeMail, bearer, make_settings, sign_in
+from tests.test_migrate import ALEMBIC_INI, POSTGRES_URL, postgres
 
 
 async def _events(app: FastAPI) -> list[AuthEventKind]:
@@ -105,6 +113,320 @@ async def test_refresh_rotates_and_reuse_revokes_device(
     after = await client.post("/v1/auth/refresh", json={"refresh_token": new["refresh_token"]})
     assert after.status_code == 401
     assert AuthEventKind.REFRESH_REUSE in await _events(app)
+
+
+# Made-up tokens of the shape the app makes: 32 random bytes, URL-safe.
+NEXT = "app-made-next-token-0001-aaaaaaaaaaaaaaaaaaa"
+OTHER_NEXT = "app-made-next-token-0002-bbbbbbbbbbbbbbbbbbb"
+
+
+async def _refresh(
+    client: httpx.AsyncClient, token: str, next_token: str | None = None
+) -> httpx.Response:
+    body = {"refresh_token": token}
+    if next_token is not None:
+        body["next_refresh_token"] = next_token
+    return await client.post("/v1/auth/refresh", json=body)
+
+
+async def _unused_tokens(app: FastAPI) -> int:
+    async with app.state.sessionmaker() as session:
+        unused = await session.scalars(select(RefreshToken).where(RefreshToken.used_at.is_(None)))
+        return len(list(unused))
+
+
+async def test_refresh_rotates_to_the_token_the_app_chose(
+    client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    tokens = await sign_in(client, mail)
+
+    rotated = await _refresh(client, tokens["refresh_token"], NEXT)
+
+    assert rotated.status_code == 200
+    assert rotated.json()["refresh_token"] == NEXT
+    assert (await client.get("/v1/auth/devices", headers=bearer(rotated.json()))).status_code == 200
+    # It is the device's token now: it rotates like one of ours.
+    after = await _refresh(client, NEXT, OTHER_NEXT)
+    assert after.status_code == 200
+    assert after.json()["refresh_token"] == OTHER_NEXT
+
+
+async def test_refresh_asked_again_after_a_lost_answer_gets_the_same_answer(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    """The app never saw our answer (no signal, or it was closed for an update)."""
+    tokens = await sign_in(client, mail)
+    lost = await _refresh(client, tokens["refresh_token"], NEXT)
+    assert lost.status_code == 200
+
+    # Twice: a second answer can be lost too.
+    for _ in range(2):
+        again = await _refresh(client, tokens["refresh_token"], NEXT)
+        assert again.status_code == 200
+        assert again.json()["refresh_token"] == NEXT
+        assert again.json()["device_id"] == tokens["device_id"]
+        assert (
+            await client.get("/v1/auth/devices", headers=bearer(again.json()))
+        ).status_code == 200
+
+    assert AuthEventKind.REFRESH_REUSE not in await _events(app)
+    # Nothing new was issued: the chain carries on from the one next token.
+    assert await _unused_tokens(app) == 1
+    onward = await _refresh(client, NEXT, OTHER_NEXT)
+    assert onward.status_code == 200
+
+
+async def test_asking_again_ends_once_the_next_token_has_been_used(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    tokens = await sign_in(client, mail)
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+    onward = await _refresh(client, NEXT, OTHER_NEXT)
+    assert onward.status_code == 200
+
+    # Whoever still holds the first pair is behind the phone: that is reuse.
+    stale = await _refresh(client, tokens["refresh_token"], NEXT)
+
+    assert stale.status_code == 401
+    assert AuthEventKind.REFRESH_REUSE in await _events(app)
+    assert (await client.get("/v1/auth/devices", headers=bearer(onward.json()))).status_code == 401
+
+
+@pytest.mark.parametrize("guess", [None, OTHER_NEXT])
+async def test_a_used_token_without_the_next_one_still_revokes_the_device(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail, guess: str | None
+) -> None:
+    """A thief with an old token does not know the token it was rotated to."""
+    tokens = await sign_in(client, mail)
+    rotated = await _refresh(client, tokens["refresh_token"], NEXT)
+    assert rotated.status_code == 200
+
+    replay = await _refresh(client, tokens["refresh_token"], guess)
+
+    assert replay.status_code == 401
+    assert AuthEventKind.REFRESH_REUSE in await _events(app)
+    assert (await client.get("/v1/auth/devices", headers=bearer(rotated.json()))).status_code == 401
+    assert (await _refresh(client, NEXT, OTHER_NEXT)).status_code == 401
+
+
+async def test_another_devices_token_is_no_proof_for_asking_again(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    phone = await sign_in(client, mail)
+    other = await sign_in(client, mail, device="Second phone")
+    assert (await _refresh(client, phone["refresh_token"], NEXT)).status_code == 200
+
+    replay = await _refresh(client, phone["refresh_token"], other["refresh_token"])
+
+    assert replay.status_code == 401
+    assert AuthEventKind.REFRESH_REUSE in await _events(app)
+    # The other phone is untouched.
+    assert (await _refresh(client, other["refresh_token"])).status_code == 200
+
+
+async def test_a_next_token_that_is_already_a_token_is_not_taken(
+    client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    phone = await sign_in(client, mail)
+    other = await sign_in(client, mail, device="Second phone")
+
+    rotated = await _refresh(client, phone["refresh_token"], other["refresh_token"])
+
+    assert rotated.status_code == 200
+    ours = rotated.json()["refresh_token"]
+    assert ours not in {other["refresh_token"], phone["refresh_token"]}
+    assert rotated.json()["device_id"] == phone["device_id"]
+    # Each phone keeps its own token.
+    assert (await _refresh(client, ours)).status_code == 200
+    kept = await _refresh(client, other["refresh_token"])
+    assert kept.status_code == 200
+    assert kept.json()["device_id"] == other["device_id"]
+
+
+@pytest.mark.parametrize("bad", ["short", "x" * 42, "has spaces " + "x" * 43, "x" * 129])
+async def test_a_malformed_next_token_is_refused_and_changes_nothing(
+    client: httpx.AsyncClient, mail: FakeMail, bad: str
+) -> None:
+    tokens = await sign_in(client, mail)
+
+    refused = await _refresh(client, tokens["refresh_token"], bad)
+
+    assert refused.status_code == 422
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+
+
+async def test_asking_again_stops_when_the_next_token_expires(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    tokens = await sign_in(client, mail)
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+    async with app.state.sessionmaker() as session:
+        newest = await session.scalar(
+            select(RefreshToken).where(RefreshToken.token_hash == hash_refresh_token(NEXT))
+        )
+        assert newest is not None
+        newest.expires_at = utcnow() - timedelta(seconds=1)
+        await session.commit()
+
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 401
+
+
+@pytest.mark.parametrize(("hours_ago", "answered"), [(167, True), (168, False)])
+async def test_asking_again_is_answered_only_within_the_window(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    mail: FakeMail,
+    settings: Settings,
+    hours_ago: int,
+    answered: bool,
+) -> None:
+    """A week by default: long enough for a phone to be opened again after an update."""
+    assert settings.refresh_repeat_window_hours == 168
+    tokens = await sign_in(client, mail)
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+    async with app.state.sessionmaker() as session:
+        used = await session.scalar(
+            select(RefreshToken).where(
+                RefreshToken.token_hash == hash_refresh_token(tokens["refresh_token"])
+            )
+        )
+        assert used is not None
+        used.used_at = utcnow() - timedelta(hours=hours_ago)
+        await session.commit()
+
+    again = await _refresh(client, tokens["refresh_token"], NEXT)
+
+    if answered:
+        assert again.status_code == 200
+        assert again.json()["refresh_token"] == NEXT
+        assert AuthEventKind.REFRESH_REUSE not in await _events(app)
+    else:
+        assert again.status_code == 401
+        assert AuthEventKind.REFRESH_REUSE in await _events(app)
+        assert (await _refresh(client, NEXT, OTHER_NEXT)).status_code == 401
+
+
+async def test_asking_again_is_answered_a_few_times_then_it_is_reuse(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail, settings: Settings
+) -> None:
+    tokens = await sign_in(client, mail)
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+    for _ in range(settings.refresh_repeat_limit):
+        assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+    assert AuthEventKind.REFRESH_REUSE not in await _events(app)
+
+    once_more = await _refresh(client, tokens["refresh_token"], NEXT)
+
+    assert once_more.status_code == 401
+    assert AuthEventKind.REFRESH_REUSE in await _events(app)
+    assert (await _refresh(client, NEXT, OTHER_NEXT)).status_code == 401
+
+
+async def test_an_older_token_is_refused_even_with_the_newest_one(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    """Only the token just rotated can be sent again, never one from further back."""
+    tokens = await sign_in(client, mail)
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+    newest = await _refresh(client, NEXT, OTHER_NEXT)
+    assert newest.status_code == 200
+
+    stolen = await _refresh(client, tokens["refresh_token"], OTHER_NEXT)
+
+    assert stolen.status_code == 401
+    assert AuthEventKind.REFRESH_REUSE in await _events(app)
+    assert (await client.get("/v1/auth/devices", headers=bearer(newest.json()))).status_code == 401
+
+
+async def test_a_token_used_before_repeats_existed_cannot_be_sent_again(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    tokens = await sign_in(client, mail)
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+    async with app.state.sessionmaker() as session:
+        used = await session.scalar(
+            select(RefreshToken).where(
+                RefreshToken.token_hash == hash_refresh_token(tokens["refresh_token"])
+            )
+        )
+        assert used is not None
+        used.successor_id = None  # as rows rotated by an earlier release are
+        await session.commit()
+
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 401
+    assert AuthEventKind.REFRESH_REUSE in await _events(app)
+
+
+async def test_asking_again_cannot_bring_back_a_signed_out_device(
+    client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    tokens = await sign_in(client, mail)
+    rotated = await _refresh(client, tokens["refresh_token"], NEXT)
+    assert (
+        await client.post("/v1/auth/sign-out", headers=bearer(rotated.json()))
+    ).status_code == 204
+
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 401
+    assert (await _refresh(client, NEXT, OTHER_NEXT)).status_code == 401
+
+
+class TestRepeatsTurnedOff:
+    @pytest.fixture
+    def settings(self, tmp_path: Path) -> Settings:
+        return make_settings(tmp_path, refresh_repeat_limit=0)
+
+    async def test_every_second_use_signs_the_device_out(
+        self, app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+    ) -> None:
+        tokens = await sign_in(client, mail)
+        rotated = await _refresh(client, tokens["refresh_token"], NEXT)
+        assert rotated.status_code == 200
+        assert rotated.json()["refresh_token"] == NEXT
+
+        assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 401
+        assert AuthEventKind.REFRESH_REUSE in await _events(app)
+
+
+@pytest.mark.postgres
+@postgres
+async def test_the_same_refresh_sent_several_times_at_once_gets_one_answer(
+    tmp_path: Path,
+) -> None:
+    """A retry can arrive while a slow first try is still running, on another instance."""
+    assert POSTGRES_URL is not None
+    engine = create_engine(POSTGRES_URL)
+    try:
+        await upgrade_to_head(engine, ALEMBIC_INI)
+        maker = create_sessionmaker(engine)
+        settings = make_settings(tmp_path, database_url=POSTGRES_URL)
+        async with maker() as session:
+            signed_in = await service.google_sign_in(
+                session, settings, f"made-up-subject-{secrets.token_hex(8)}", "Test phone"
+            )
+        next_token = secrets.token_urlsafe(32)
+
+        async def ask() -> service.IssuedTokens:
+            async with maker() as session:
+                return await service.refresh_tokens(
+                    session, settings, signed_in.refresh_token, next_token
+                )
+
+        answers = await asyncio.gather(*(ask() for _ in range(4)))
+
+        assert {answer.refresh_token for answer in answers} == {next_token}
+        async with maker() as session:
+            device = await session.get(Device, signed_in.device_id)
+            assert device is not None
+            assert device.revoked_at is None
+            unused = await session.scalars(
+                select(RefreshToken).where(
+                    RefreshToken.device_id == device.id, RefreshToken.used_at.is_(None)
+                )
+            )
+            assert len(list(unused)) == 1
+            await service.delete_account(session, signed_in.account_id)
+    finally:
+        await engine.dispose()
 
 
 async def test_sign_out_ends_access(client: httpx.AsyncClient, mail: FakeMail) -> None:
