@@ -50,6 +50,7 @@ def upgrade() -> None:
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("owner_key", sa.String(length=43), nullable=False),
         sa.Column("valid_until", sa.BigInteger(), nullable=False),
+        sa.Column("first_cursor", sa.BigInteger(), nullable=False),
         sa.Column("last_cursor", sa.BigInteger(), nullable=False),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_sync_spaces")),
     )
@@ -81,7 +82,6 @@ def upgrade() -> None:
         sa.Column("key", sa.String(length=43), nullable=False),
         sa.Column("added_at", sa.BigInteger(), nullable=False),
         sa.Column("acked", sa.BigInteger(), nullable=False),
-        sa.Column("served", sa.BigInteger(), nullable=False),
         sa.ForeignKeyConstraint(
             ["space_id"],
             ["sync_spaces.id"],

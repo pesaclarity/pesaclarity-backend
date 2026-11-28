@@ -39,11 +39,22 @@ PULL_MAX_BYTES = 4 * 1024 * 1024
 # JSON numbers the phone can hold exactly (JavaScript's and Dart's safe integers).
 MAX_SAFE_INTEGER = 2**53 - 1
 
-# A body must arrive within this many seconds, plus the time its declared length takes at
-# the slowest rate allowed. A request is timed when its body has arrived, so holding a body
-# back gains nothing; this only stops a caller keeping a connection open for nothing.
-BODY_SECONDS = 10.0
-BODY_MIN_BYTES_PER_SECOND = 16 * 1024
+# A body is cut off when nothing of it arrives for this long, or when it falls behind the
+# slowest average rate allowed (so far behind that even this many seconds of grace do not
+# cover it). A request is timed when its body has arrived, so holding one back gains
+# nothing: these only stop a caller keeping a connection for nothing. At this rate the
+# largest batch still arrives inside Cloud Run's 300 seconds.
+BODY_IDLE_SECONDS = 10.0
+BODY_MIN_BYTES_PER_SECOND = 4 * 1024
+# A body that has not all arrived after this long needs one of the few places there are for
+# slow bodies, per address and per instance. Quick ones, the usual case, need none.
+BODY_FREE_SECONDS = 1.0
+
+# A new space starts its cursors at a random place, so a cursor kept from a space that was
+# deleted and made again under the same id is not a cursor of the new one. All cursors stay
+# far below ``MAX_SAFE_INTEGER``.
+FIRST_CURSOR_FLOOR = 2**32
+FIRST_CURSOR_SPREAD = 2**48
 
 ID_LENGTH = 64
 KEY_LENGTH = 43

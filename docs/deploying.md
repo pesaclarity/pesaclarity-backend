@@ -167,6 +167,32 @@ The routes under `/v1/spaces` ship with the server (README, "Group sync"). Until
 
 The limits (`NGOME_GROUP_SYNC_KEY_REQUESTS_PER_MINUTE`, `NGOME_GROUP_SYNC_KEY_PUSHES_PER_MINUTE`, `NGOME_GROUP_SYNC_ADDRESS_REQUESTS_PER_MINUTE`) are kept in each instance's memory, so with the service's maximum of 3 instances a caller can get up to three times each. Many phones can share one address on a mobile network; raise the per-address limit if phones report `rate_limited`.
 
+Slow uploads are capped as well. A body that has not all arrived after one second needs one of a few places: `NGOME_GROUP_SYNC_BODIES_PER_ADDRESS` (4) for one address and `NGOME_GROUP_SYNC_BODIES_PER_INSTANCE` (16) on an instance. With none left it gets `rate_limited`, which the app tries again. Keep the second well under the service's concurrency (80 requests an instance by default), since its job is to leave room for sign-in and the vault when uploads are slow or held open. A body is cut off after 10 seconds with nothing arriving, or when it falls behind 4 KiB a second, so the largest batch (1 MiB) needs up to about 270 seconds: leave the service's request timeout at its default of 300 seconds or more.
+
+### A batch whose object is gone
+
+**What you see.** In the service's log, `sync.error` with `kind=ObjectMissingError`, once each time one member's phone syncs, and `500` on `GET /v1/spaces/{space}/batches` in the request log if you kept it. A batch's row is in Postgres and its object is not in the blob store. The server does not skip it: the member it is for gets every batch before it and none after, until someone deals with it. Pushes, and other members' pulls, carry on.
+
+**What to do.**
+
+1. **Check the store before anything else.** The usual cause is not a lost object but the server reading another store than the one the batches were written to: `NGOME_VAULT_BLOB_STORE` or one of the `NGOME_VAULT_S3_*` settings changed, the bucket was emptied, or a lifecycle rule deletes objects. If so, put the setting or the objects back. Nothing is lost then, and no row should be deleted.
+2. **Count them.** This deletes nothing. It uses the purge job, which has the server's settings:
+
+   ```sh
+   gcloud run jobs execute "$CLOUD_RUN_PURGE_JOB" --region "$GCP_REGION" --args lost-batches --wait
+   gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="'"$CLOUD_RUN_PURGE_JOB"'" AND jsonPayload.event="sync.lost_batches"' \
+     --limit 1 --format 'value(jsonPayload)'   # checked=… lost=… dropped=0
+   ```
+
+   Elsewhere: `ngome-purge lost-batches`, with the same environment as the API. It opens every stored batch's object once, so it takes a while on a large store.
+3. **If the objects are truly gone, drop their rows:**
+
+   ```sh
+   gcloud run jobs execute "$CLOUD_RUN_PURGE_JOB" --region "$GCP_REGION" --args lost-batches,--drop --wait
+   ```
+
+   The log then says `dropped=…`. Each dropped batch is an update that will never reach the member it was for; nothing on the server says who that is. Their phones carry on from the next batch at their next sync. If more than half of all batches have no object the command deletes nothing and exits with 2, because that is what the wrong store looks like: go back to step 1. Only when you are sure the store is right, add `--even-if-most` (`--args lost-batches,--drop,--even-if-most`).
+
 To try it against a test build of the app, mint a licence with the private key (`uv run ngome-licence-key mint --key-file licence.key --days 30`). The app has no place to hold a licence yet (decision 0032), so a test build needs a small change to send it.
 
 ## Adding R2

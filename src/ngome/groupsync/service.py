@@ -24,6 +24,12 @@ Nonces are kept as digests and outlive their space, so a copy of a request made 
 space was deleted is still refused if the space is made again. They are swept a minute after
 they run out, never sooner, so a sweep cannot let a copy in while it is being served.
 
+A space's cursors start at a random number and go up by one for each batch. A pull whose
+``since`` is not one of the space's own cursors comes from a phone that kept the cursor of a
+space since deleted and made again: it is answered from the beginning and nothing is taken
+as pulled. Nothing is remembered to decide this, so the answer is the same however often the
+phone asks.
+
 Batch bytes go to the blob store before their row, so a row never points at a missing
 object. The object key is noted first (``sync_pending_blobs``), so an object whose push died
 half way is found and deleted by the purge.
@@ -47,8 +53,12 @@ from ngome.db.upsert import insert_for
 from ngome.groupsync.licence import Ed25519LicenceVerifier, LicenceVerifier
 from ngome.groupsync.models import SyncBatch, SyncMember, SyncNonce, SyncPendingBlob, SyncSpace
 from ngome.groupsync.protocol import (
-    BODY_SECONDS,
+    BODY_FREE_SECONDS,
+    BODY_IDLE_SECONDS,
+    BODY_MIN_BYTES_PER_SECOND,
     CLOCK_WINDOW_MS,
+    FIRST_CURSOR_FLOOR,
+    FIRST_CURSOR_SPREAD,
     MAX_MEMBERS,
     MAX_SAFE_INTEGER,
     PULL_MAX_BATCHES,
@@ -60,7 +70,7 @@ from ngome.groupsync.protocol import (
     is_padded_size,
     sha256_b64url,
 )
-from ngome.groupsync.ratelimit import RateLimiter
+from ngome.groupsync.ratelimit import InFlight, RateLimiter
 from ngome.groupsync.retention import BatchRow, expired_batches
 from ngome.vault.models import BlobDeletion
 from ngome.vault.storage import BlobNotFoundError, BlobStore
@@ -100,6 +110,12 @@ def wall_clock_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+def random_first_cursor() -> int:
+    """Where a new space's cursors start. Random, so that a cursor a phone kept from a space
+    since deleted and made again under the same id falls outside the new space's range."""
+    return FIRST_CURSOR_FLOOR + secrets.randbelow(FIRST_CURSOR_SPREAD)
+
+
 @dataclass
 class GroupSync:
     """What the routes share on one instance: the licence check, the in-memory limits and
@@ -112,9 +128,17 @@ class GroupSync:
     # Per caller's address: a backstop against floods. The address is only ever a key in
     # this instance's memory.
     addresses: RateLimiter
+    # Bodies that are taking their time to arrive, per caller's address and on this
+    # instance in all.
+    bodies: InFlight
     clock: Callable[[], int] = wall_clock_ms
-    # How long a request's body may take to arrive, before the allowance for its size.
-    body_seconds: float = BODY_SECONDS
+    first_cursor: Callable[[], int] = random_first_cursor
+    # A body is cut off after this long with nothing arriving, or when it has fallen
+    # further behind this average rate than that much grace covers.
+    body_idle_seconds: float = BODY_IDLE_SECONDS
+    body_min_bytes_per_second: float = BODY_MIN_BYTES_PER_SECOND
+    # A body still arriving after this long must hold one of the places in ``bodies``.
+    body_free_seconds: float = BODY_FREE_SECONDS
     _next_nonce_sweep: int = field(default=0, init=False)
 
     @classmethod
@@ -127,6 +151,9 @@ class GroupSync:
             requests=RateLimiter(per_key, per_key),
             pushes=RateLimiter(pushes, pushes),
             addresses=RateLimiter(per_address, per_address),
+            bodies=InFlight(
+                settings.group_sync_bodies_per_address, settings.group_sync_bodies_per_instance
+            ),
         )
 
     def nonce_sweep_due(self, now_ms: int) -> bool:
@@ -159,26 +186,30 @@ class Answer:
 class _Space:
     owner: str
     valid_until: int
+    first_cursor: int
     last_cursor: int
+
+    def gave_out(self, cursor: int) -> bool:
+        """Whether ``cursor`` is one this space, as it is now, can have handed to a phone."""
+        return self.first_cursor <= cursor <= self.last_cursor
 
 
 @dataclass(frozen=True, slots=True)
 class _Member:
     acked: int
-    served: int
 
 
 # ------------------------------------------------------------ shared checks
 
 
 async def _space(session: AsyncSession, space_id: str, *, lock: bool = False) -> _Space | None:
-    query = select(SyncSpace.owner_key, SyncSpace.valid_until, SyncSpace.last_cursor).where(
-        SyncSpace.id == space_id
-    )
+    query = select(
+        SyncSpace.owner_key, SyncSpace.valid_until, SyncSpace.first_cursor, SyncSpace.last_cursor
+    ).where(SyncSpace.id == space_id)
     if lock:
         query = query.with_for_update()
     row = (await session.execute(query)).first()
-    return None if row is None else _Space(row.owner_key, row.valid_until, row.last_cursor)
+    return None if row is None else _Space(*row)
 
 
 async def _is_member(session: AsyncSession, space_id: str, key: str) -> bool:
@@ -204,22 +235,22 @@ async def _member_space(
         if space is not None:
             row = (
                 await session.execute(
-                    select(SyncMember.acked, SyncMember.served).where(
+                    select(SyncMember.acked).where(
                         SyncMember.space_id == call.space, SyncMember.key == call.signer
                     )
                 )
             ).first()
-        member = None if row is None else _Member(row.acked, row.served)
+        member = None if row is None else _Member(row.acked)
     else:
         both = (
             await session.execute(
                 select(
                     SyncSpace.owner_key,
                     SyncSpace.valid_until,
+                    SyncSpace.first_cursor,
                     SyncSpace.last_cursor,
                     SyncMember.key,
                     SyncMember.acked,
-                    SyncMember.served,
                 )
                 .select_from(SyncSpace)
                 .outerjoin(
@@ -229,8 +260,8 @@ async def _member_space(
                 .where(SyncSpace.id == call.space)
             )
         ).first()
-        space = None if both is None else _Space(*both[:3])
-        member = None if both is None or both.key is None else _Member(both.acked, both.served)
+        space = None if both is None else _Space(*both[:4])
+        member = None if both is None or both.key is None else _Member(both.acked)
     if space is None:
         raise RefusedError(404, "not_found")
     if member is None:
@@ -330,9 +361,16 @@ async def create(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
     _limit(state.requests, call)
     await _use_nonce(session, state, call)
     insert = insert_for(session)
+    first = state.first_cursor()
     made = await session.execute(
         insert(SyncSpace)
-        .values(id=call.space, owner_key=call.signer, valid_until=valid_until, last_cursor=0)
+        .values(
+            id=call.space,
+            owner_key=call.signer,
+            valid_until=valid_until,
+            first_cursor=first,
+            last_cursor=first,
+        )
         .on_conflict_do_nothing(index_elements=[SyncSpace.id])
         .returning(SyncSpace.id)
     )
@@ -342,7 +380,7 @@ async def create(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
         raise RefusedError(409, "exists")
     await session.execute(
         insert(SyncMember).values(
-            space_id=call.space, key=call.signer, added_at=call.now, acked=0, served=0
+            space_id=call.space, key=call.signer, added_at=call.now, acked=first
         )
     )
     await session.commit()
@@ -424,7 +462,6 @@ async def add_member(session: AsyncSession, state: GroupSync, call: Call, key: s
             key=key,
             added_at=max(call.now, (newest or 0) + 1),
             acked=space.last_cursor,
-            served=space.last_cursor,
         )
     )
     await session.commit()
@@ -655,10 +692,12 @@ async def pull(
     since = parse_since(since_text)
     _limit(state.requests, call)
     await _use_nonce(session, state, call)
-    if since > member.served:
-        # No pull has ever answered this member with a cursor that high, so it is not from
-        # this space as it is now: the owner deleted the space and made it again, and the
-        # phone kept its old cursor. Start over, and take nothing as pulled on its word.
+    if since and not space.gave_out(since):
+        # Not a cursor of this space as it is now: the owner deleted the space and made it
+        # again, and the phone kept the old one's cursor. Start from the beginning, and take
+        # nothing as pulled on its word. Nothing is remembered about this, so the phone gets
+        # the same answer however often it asks: a lost answer, a failed pull or a second
+        # phone of the same member changes nothing.
         since = 0
     if since > member.acked:
         await session.execute(
@@ -669,16 +708,6 @@ async def pull(
                 SyncMember.acked < since,
             )
             .values(acked=since)
-        )
-    if space.last_cursor > member.served:
-        await session.execute(
-            update(SyncMember)
-            .where(
-                SyncMember.space_id == call.space,
-                SyncMember.key == call.signer,
-                SyncMember.served < space.last_cursor,
-            )
-            .values(served=space.last_cursor)
         )
     # Up to the cursor read with the space: a batch pushed after that is not skipped by the
     # jump to ``next`` below, it comes with the next pull.

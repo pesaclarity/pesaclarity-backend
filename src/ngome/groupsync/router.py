@@ -14,6 +14,7 @@ Live notices over a WebSocket (``/ws``) are not served here; phones pull.
 """
 
 import asyncio
+import time
 import traceback
 from collections.abc import Awaitable, Callable
 from typing import cast
@@ -28,7 +29,6 @@ from ngome.core.config import Settings
 from ngome.core.logging import get_logger
 from ngome.groupsync import service
 from ngome.groupsync.protocol import (
-    BODY_MIN_BYTES_PER_SECOND,
     HEADER_BATCH,
     HEADER_KEY,
     HEADER_NONCE,
@@ -71,11 +71,14 @@ def _signed_path(request: Request) -> str:
     return f"{path}?{query.decode('latin-1')}" if query else path
 
 
-def _check_address(request: Request, state: GroupSync, now: int) -> None:
+def _check_address(request: Request, state: GroupSync, now: int) -> str:
+    """Count the request against its caller's address, and return the address (a key in
+    this instance's memory, nothing more)."""
     settings = cast(Settings, request.app.state.settings)
     address = client_address(request, settings.proxy_hops) or "?"
     if not state.addresses.take(address, now):
         raise RefusedError(429, "rate_limited")
+    return address
 
 
 def _declared_length(request: Request) -> int | None:
@@ -86,20 +89,64 @@ def _declared_length(request: Request) -> int | None:
     return int(declared)
 
 
-async def _read_body(request: Request, state: GroupSync) -> bytes:
-    """The whole body, up to the cap, within its deadline: a base time plus what its
-    declared length takes at the slowest rate allowed."""
-    declared = min(_declared_length(request) or 0, MAX_BODY_BYTES)
+async def _read_body(request: Request, state: GroupSync, address: str) -> bytes:
+    """The whole body, up to the cap.
+
+    Timed against what has actually arrived, never against what was promised: the body is
+    cut off when nothing comes for ``body_idle_seconds``, and when it has fallen further
+    behind ``body_min_bytes_per_second`` than that much grace covers. So a caller who sends
+    nothing is gone in ten seconds whatever length they declared, and a slow but steady
+    phone gets the time its bytes need.
+
+    A body that is not all here after ``body_free_seconds`` must hold one of the places for
+    slow bodies, of which there are only so many per address and on the instance. With none
+    left it is refused there and then. So slow or stalled uploads cannot take the instance's
+    capacity from the other routes, and quick ones, the usual case, are never counted.
+    """
     body = bytearray()
+    chunks = request.stream().__aiter__()
+    started = last = time.monotonic()
+    placed = False
+    # Kept across the waits below and only cancelled when the body is given up on: a read
+    # that is cancelled and asked for again would lose the rest of the body.
+    reading: asyncio.Future[bytes] | None = None
     try:
-        async with asyncio.timeout(state.body_seconds + declared / BODY_MIN_BYTES_PER_SECOND):
-            async for chunk in request.stream():
-                body.extend(chunk)
-                if len(body) > MAX_BODY_BYTES:
-                    raise RefusedError(413, "too_large")
-    except TimeoutError:
-        raise RefusedError(408, "too_slow") from None
-    return bytes(body)
+        while True:
+            if not placed and time.monotonic() - started >= state.body_free_seconds:
+                if not state.bodies.enter(address):
+                    raise RefusedError(429, "rate_limited")
+                placed = True
+            earned = state.body_idle_seconds + len(body) / state.body_min_bytes_per_second
+            too_slow_at = min(last + state.body_idle_seconds, started + earned)
+            wake_at = too_slow_at if placed else min(too_slow_at, started + state.body_free_seconds)
+            if reading is None:
+                reading = asyncio.ensure_future(anext(chunks))
+            await asyncio.wait({reading}, timeout=max(wake_at - time.monotonic(), 0.0))
+            if not reading.done():
+                if time.monotonic() >= too_slow_at:
+                    raise RefusedError(408, "too_slow")
+                continue  # only the free second is over: take a place and wait on
+            arrived, reading = reading, None
+            try:
+                chunk = arrived.result()
+            except StopAsyncIteration:
+                return bytes(body)
+            last = time.monotonic()
+            body.extend(chunk)
+            if len(body) > MAX_BODY_BYTES:
+                raise RefusedError(413, "too_large")
+    finally:
+        if reading is not None:
+            reading.cancel()
+            reading.add_done_callback(_forget)
+        if placed:
+            state.bodies.leave(address)
+
+
+def _forget(reading: "asyncio.Future[bytes]") -> None:
+    """Take whatever a read that was given up on ended with, so asyncio does not report it."""
+    if not reading.cancelled():
+        reading.exception()
 
 
 def _refuse(problem: str | None) -> None:
@@ -117,7 +164,7 @@ async def _open(request: Request, space: str, state: GroupSync) -> Call:
     """
     if not is_id(space):
         raise RefusedError(404, "not_found")
-    _check_address(request, state, state.clock())
+    address = _check_address(request, state, state.clock())
     headers = request.headers
     parts = SignedParts(
         key=headers.get(HEADER_KEY, ""),
@@ -128,7 +175,7 @@ async def _open(request: Request, space: str, state: GroupSync) -> Call:
     if (_declared_length(request) or 0) > MAX_BODY_BYTES:
         raise RefusedError(413, "too_large")
     _refuse(check_headers(parts, state.clock()))
-    body = await _read_body(request, state)
+    body = await _read_body(request, state, address)
     now = state.clock()
     _refuse(check_signature(parts, request.method, _signed_path(request), body, now))
     return Call(space=space, signer=parts.key, parts=parts, body=body, now=now)

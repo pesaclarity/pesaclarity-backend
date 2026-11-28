@@ -13,8 +13,11 @@ import asyncio
 import base64
 import json
 import os
+import random
+import re
 import secrets
 import stat
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -33,17 +36,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ngome.api.app import create_app
 from ngome.auth import retention
-from ngome.core.config import Settings
+from ngome.core.config import Settings, get_settings
 from ngome.core.ed25519 import is_small_order
 from ngome.db.migrate import upgrade_to_head
 from ngome.db.models import Base
 from ngome.db.session import create_engine, create_sessionmaker
 from ngome.groupsync import licence as licences
-from ngome.groupsync import service
+from ngome.groupsync import repair, service
 from ngome.groupsync.licence import Ed25519LicenceVerifier, LicenceResult
 from ngome.groupsync.models import SyncBatch, SyncMember, SyncNonce, SyncPendingBlob, SyncSpace
 from ngome.groupsync.protocol import (
     CLOCK_WINDOW_MS,
+    FIRST_CURSOR_FLOOR,
+    FIRST_CURSOR_SPREAD,
     MAX_BATCH_BYTES,
     MAX_MEMBERS,
     PULL_MAX_BATCHES,
@@ -314,6 +319,16 @@ class Sync:
     async def pull(self, member: Member, space: str, since: int = 0) -> Result:
         return await self.call(member, "GET", f"/v1/spaces/{space}/batches?since={since}")
 
+    async def first(self, space: str) -> int:
+        """Where the space's cursors start: a random number, new each time it is made. Its
+        first batch gets this plus one."""
+        async with self.maker() as session:
+            first = await session.scalar(
+                select(SyncSpace.first_cursor).where(SyncSpace.id == space)
+            )
+        assert first is not None
+        return first
+
     async def count(self, table: type[Base], *where: Any) -> int:
         async with self.maker() as session:
             total = await session.scalar(select(func.count()).select_from(table).where(*where))
@@ -358,6 +373,12 @@ class Sync:
 
 
 MakeSync = Callable[..., Awaitable[Sync]]
+
+
+def steps(result: Result, first: int) -> list[int]:
+    """The cursors of a pull's batches, counted from the space's first cursor: its first
+    batch is 1."""
+    return [batch["cursor"] - first for batch in result.data["batches"]]
 
 
 async def _wipe(app: FastAPI) -> None:
@@ -441,16 +462,19 @@ async def sync(make_sync: MakeSync) -> Sync:
 async def test_two_members_push_and_pull(sync: Sync) -> None:
     owner, jane = new_member(), new_member()
     space = await sync.new_space(owner)
+    # A space's cursors start at a random place, far from zero, and count up by one.
+    start = await sync.first(space)
+    assert FIRST_CURSOR_FLOOR <= start < FIRST_CURSOR_FLOOR + FIRST_CURSOR_SPREAD < 2**53
     added = await sync.add(owner, space, jane)
-    assert (added.status, added.data) == (201, {"added": True, "cursor": 0})
+    assert (added.status, added.data) == (201, {"added": True, "cursor": start})
 
     batch_id = random_id()
     first = await sync.push(owner, space, padded(2048, 1), batch_id, jane.key)
-    assert (first.status, first.data) == (201, {"cursor": 1, "duplicate": False})
+    assert (first.status, first.data) == (201, {"cursor": start + 1, "duplicate": False})
 
     # Same id and bytes again: the same cursor, not a second batch.
     again = await sync.push(owner, space, padded(2048, 1), batch_id, jane.key)
-    assert (again.status, again.data) == (200, {"cursor": 1, "duplicate": True})
+    assert (again.status, again.data) == (200, {"cursor": start + 1, "duplicate": True})
     # Same id, other bytes: refused. So is the same id from someone else.
     taken = await sync.push(owner, space, padded(2048, 2), batch_id, jane.key)
     assert (taken.status, taken.error) == (409, "batch_id_taken")
@@ -465,17 +489,18 @@ async def test_two_members_push_and_pull(sync: Sync) -> None:
     got = janes.data["batches"][0]
     assert got["id"] == batch_id
     assert got["from"] == owner.key
-    assert got["cursor"] == 1
+    assert got["cursor"] == start + 1
     assert got["at"] == sync.clock.ms
     assert from_b64url(got["data"]) == padded(2048, 1)
-    assert (janes.data["next"], janes.data["more"], janes.data["readOnly"]) == (2, False, False)
+    assert (janes.data["next"], janes.data["more"]) == (start + 2, False)
+    assert janes.data["readOnly"] is False
 
     owners = await sync.pull(owner, space)
     assert [b["from"] for b in owners.data["batches"]] == [jane.key]
     assert from_b64url(owners.data["batches"][0]["data"]) == padded(1024, 3)
     # Nothing new after the cursor.
     after = await sync.pull(owner, space, owners.data["next"])
-    assert (after.data["batches"], after.data["next"]) == ([], 2)
+    assert (after.data["batches"], after.data["next"]) == ([], start + 2)
 
     # Unpadded sizes are refused.
     unpadded = await sync.push(jane, space, bytes(1000))
@@ -487,7 +512,7 @@ async def test_two_members_push_and_pull(sync: Sync) -> None:
         "members": [owner.key, jane.key],
         "validUntil": sync.clock.ms + 365 * DAY_MS,
         "readOnly": False,
-        "cursor": 2,
+        "cursor": start + 2,
     }
 
 
@@ -496,9 +521,11 @@ async def test_a_batch_goes_to_the_one_member_it_is_for_or_to_everyone(sync: Syn
     space = await sync.new_space(owner)
     await sync.add(owner, space, jane)
     await sync.add(owner, space, otieno)
+    start = await sync.first(space)
 
-    assert (await sync.push(owner, space, padded(1024, 1), to=jane.key)).data["cursor"] == 1
-    assert (await sync.push(owner, space, padded(1024, 2))).data["cursor"] == 2
+    first = await sync.push(owner, space, padded(1024, 1), to=jane.key)
+    assert first.data["cursor"] == start + 1
+    assert (await sync.push(owner, space, padded(1024, 2))).data["cursor"] == start + 2
     for bad in (stranger.key, "not-a-key"):
         refused = await sync.push(owner, space, padded(1024), to=bad)
         assert (refused.status, refused.error) == (400, "bad_recipient")
@@ -506,19 +533,19 @@ async def test_a_batch_goes_to_the_one_member_it_is_for_or_to_everyone(sync: Syn
         refused = await sync.push(owner, space, padded(1024), batch_id=bad_id)
         assert (refused.status, refused.error) == (400, "bad_batch_id")
 
-    assert [b["cursor"] for b in (await sync.pull(jane, space)).data["batches"]] == [1, 2]
-    assert [b["cursor"] for b in (await sync.pull(otieno, space)).data["batches"]] == [2]
+    assert steps(await sync.pull(jane, space), start) == [1, 2]
+    assert steps(await sync.pull(otieno, space), start) == [2]
     # The sender is not handed their own batches back; the cursor still moves past them.
     mine = await sync.pull(owner, space)
-    assert (mine.data["batches"], mine.data["next"]) == ([], 2)
+    assert (mine.data["batches"], mine.data["next"]) == ([], start + 2)
 
     for bad_since in ("-1", "abc", "1.5", "9" * 17):
         path = f"/v1/spaces/{space}/batches?since={bad_since}"
         refused = await sync.call(jane, "GET", path)
         assert (refused.status, refused.error) == (400, "bad_cursor")
     # No cursor at all starts from the beginning.
-    start = await sync.call(jane, "GET", f"/v1/spaces/{space}/batches")
-    assert len(start.data["batches"]) == 2
+    from_the_start = await sync.call(jane, "GET", f"/v1/spaces/{space}/batches")
+    assert len(from_the_start.data["batches"]) == 2
 
 
 async def test_forged_replayed_and_stale_requests_are_refused(sync: Sync) -> None:
@@ -684,6 +711,7 @@ async def test_an_expired_licence_makes_the_space_read_only_and_renewal_opens_it
 async def test_deleting_a_space_removes_its_rows_and_its_objects(sync: Sync) -> None:
     owner, jane = new_member(), new_member()
     space = await sync.new_space(owner)
+    start = await sync.first(space)
     await sync.add(owner, space, jane)
     await sync.push(owner, space, padded(1024))
     await sync.push(owner, space, padded(4096))
@@ -718,7 +746,8 @@ async def test_deleting_a_space_removes_its_rows_and_its_objects(sync: Sync) -> 
     assert again.status == 201
     fresh = await sync.call(owner, "GET", f"/v1/spaces/{space}")
     assert fresh.data["members"] == [owner.key]
-    assert fresh.data["cursor"] == 0
+    # Its cursors start somewhere else, so one kept from the old space is not one of its own.
+    assert fresh.data["cursor"] == await sync.first(space) != start
 
 
 @pytest.mark.parametrize("make_sync", ["sqlite"], indirect=True)
@@ -812,25 +841,26 @@ async def test_a_pull_comes_in_pages(make_sync: MakeSync) -> None:
     owner, jane = new_member(), new_member()
     space = await sync.new_space(owner)
     await sync.add(owner, space, jane)
+    start = await sync.first(space)
 
     # By size: five batches of 1 MiB come four at a time.
     for fill in range(5):
         assert (await sync.push(owner, space, padded(MAX_BATCH_BYTES, fill))).status == 201
     first = await sync.pull(jane, space)
-    assert [b["cursor"] for b in first.data["batches"]] == [1, 2, 3, 4]
-    assert (first.data["next"], first.data["more"]) == (4, True)
+    assert steps(first, start) == [1, 2, 3, 4]
+    assert (first.data["next"], first.data["more"]) == (start + 4, True)
     rest = await sync.pull(jane, space, first.data["next"])
-    assert [b["cursor"] for b in rest.data["batches"]] == [5]
-    assert (rest.data["next"], rest.data["more"]) == (5, False)
+    assert steps(rest, start) == [5]
+    assert (rest.data["next"], rest.data["more"]) == (start + 5, False)
 
     # By count: at most 100 a pull.
     for _ in range(PULL_MAX_BATCHES + 1):
         assert (await sync.push(owner, space, padded(1024))).status == 201
-    page = await sync.pull(jane, space, 5)
+    page = await sync.pull(jane, space, start + 5)
     assert len(page.data["batches"]) == PULL_MAX_BATCHES
-    assert (page.data["next"], page.data["more"]) == (5 + PULL_MAX_BATCHES, True)
+    assert (page.data["next"], page.data["more"]) == (start + 5 + PULL_MAX_BATCHES, True)
     last = await sync.pull(jane, space, page.data["next"])
-    assert [b["cursor"] for b in last.data["batches"]] == [5 + PULL_MAX_BATCHES + 1]
+    assert steps(last, start) == [5 + PULL_MAX_BATCHES + 1]
     assert last.data["more"] is False
 
 
@@ -957,8 +987,8 @@ def test_sync_tables_link_to_no_account() -> None:
         if table.name.startswith("sync_")
     }
     assert columns == {
-        "sync_spaces": {"id", "owner_key", "valid_until", "last_cursor"},
-        "sync_members": {"space_id", "key", "added_at", "acked", "served"},
+        "sync_spaces": {"id", "owner_key", "valid_until", "first_cursor", "last_cursor"},
+        "sync_members": {"space_id", "key", "added_at", "acked"},
         "sync_batches": {
             "space_id",
             "cursor",
@@ -1010,7 +1040,7 @@ async def test_sign_in_plays_no_part_and_only_valid_until_is_kept_of_the_licence
     assert (row.owner_key, row.valid_until, row.last_cursor) == (
         owner.key,
         sync.clock.ms + 365 * DAY_MS,
-        0,
+        row.first_cursor,
     )
     # Nothing was written outside the sync tables.
     assert await _other_rows(sync) == before
@@ -1140,10 +1170,10 @@ async def test_the_purge_deletes_batches_everyone_has_pulled_once_they_are_old(
     assert len(keys) == 3
 
     # Jane has pulled everything. Otieno has only pulled past the first batch.
+    start = await sync.first(space)
     seen = await sync.pull(jane, space)
     await sync.pull(jane, space, seen.data["next"])
-    await sync.pull(otieno, space)
-    await sync.pull(otieno, space, 1)
+    await sync.pull(otieno, space, start + 1)
 
     # Read, but not yet 90 days old: nothing goes.
     assert (await _purge(sync, days=89)).sync_batches == 0
@@ -1156,11 +1186,13 @@ async def test_the_purge_deletes_batches_everyone_has_pulled_once_they_are_old(
         left = list(
             await session.scalars(select(SyncBatch.cursor).where(SyncBatch.space_id == space))
         )
-    assert left == [3]
+    assert left == [start + 3]
     # The objects went with their rows.
     async with sync.maker() as session:
         kept = await session.scalar(
-            select(SyncBatch.object_key).where(SyncBatch.space_id == space, SyncBatch.cursor == 3)
+            select(SyncBatch.object_key).where(
+                SyncBatch.space_id == space, SyncBatch.cursor == start + 3
+            )
         )
     assert kept is not None
     assert await sync.stored(kept) == padded(1024, 3)
@@ -1170,8 +1202,8 @@ async def test_the_purge_deletes_batches_everyone_has_pulled_once_they_are_old(
     assert await sync.count(BlobDeletion, BlobDeletion.object_key.in_(gone)) == 0
 
     # Otieno still gets his batch, and cursors are never reused.
-    assert [b["cursor"] for b in (await sync.pull(otieno, space, 1)).data["batches"]] == [3]
-    assert (await sync.push(owner, space, padded(1024))).data["cursor"] == 4
+    assert steps(await sync.pull(otieno, space, start + 1), start) == [3]
+    assert (await sync.push(owner, space, padded(1024))).data["cursor"] == start + 4
     # Once he is removed, nobody is left to read it.
     await sync.call(owner, "DELETE", f"/v1/spaces/{space}/members/{otieno.key}")
     assert (await _purge(sync, days=91)).sync_batches == 1
@@ -1249,18 +1281,19 @@ async def test_concurrent_pushes_get_distinct_cursors(make_sync: MakeSync) -> No
         for n in range(20)
     ]
     results = await asyncio.gather(*pushes)
+    start = await one.first(space)
     assert [r.status for r in results] == [201] * 20, [r.data for r in results]
-    assert sorted(r.data["cursor"] for r in results) == list(range(1, 21))
+    assert sorted(r.data["cursor"] - start for r in results) == list(range(1, 21))
 
     status = await two.call(owner, "GET", f"/v1/spaces/{space}")
-    assert status.data["cursor"] == 20
+    assert status.data["cursor"] == start + 20
     # Each member gets the other's ten, in cursor order, with the bytes that were pushed.
     for member in (owner, jane):
         pulled = (await one.pull(member, space)).data
         cursors = [b["cursor"] for b in pulled["batches"]]
         assert len(cursors) == 10
         assert cursors == sorted(cursors)
-        assert pulled["next"] == 20
+        assert pulled["next"] == start + 20
         for batch in pulled["batches"]:
             assert len(set(from_b64url(batch["data"]))) == 1
     assert await one.count(SyncPendingBlob) == 0
@@ -1274,6 +1307,7 @@ async def test_the_same_push_sent_to_two_instances_at_once_is_one_batch(
     two = await make_sync()
     owner = new_member()
     space = await one.new_space(owner)
+    start = await one.first(space)
     for attempt in range(5):
         batch_id = random_id()
         first, second = await asyncio.gather(
@@ -1281,7 +1315,7 @@ async def test_the_same_push_sent_to_two_instances_at_once_is_one_batch(
             two.push(owner, space, padded(2048, attempt), batch_id),
         )
         assert sorted([first.status, second.status]) == [200, 201]
-        assert first.data["cursor"] == second.data["cursor"] == attempt + 1
+        assert first.data["cursor"] == second.data["cursor"] == start + attempt + 1
         assert {first.data["duplicate"], second.data["duplicate"]} == {True, False}
     assert await one.count(SyncBatch, SyncBatch.space_id == space) == 5
     assert await one.count(SyncPendingBlob) == 0
@@ -1401,8 +1435,9 @@ async def test_a_member_following_next_misses_nothing_while_others_push(
                 return got
 
     cursors, got = await asyncio.gather(push_all(), pull_all())
-    assert sorted(cursors) == list(range(1, total + 1))
-    assert got == list(range(1, total + 1))  # every batch here is one Jane reads
+    start = await one.first(space)
+    assert sorted(c - start for c in cursors) == list(range(1, total + 1))
+    assert [c - start for c in got] == list(range(1, total + 1))  # Jane reads every batch
 
 
 # ---------------------------------------------------------------- object storage
@@ -1635,25 +1670,193 @@ async def test_a_request_without_a_body_held_open_is_timed_when_it_ends(sync: Sy
     assert (await sync.pull(jane, space)).status == 200
 
 
-async def test_a_body_that_does_not_arrive_in_time_is_refused(sync: Sync) -> None:
-    sync.app.state.group_sync.body_seconds = 0.2
+def _stalling(first: bytes, stall: asyncio.Event) -> AsyncIterator[bytes]:
+    async def body() -> AsyncIterator[bytes]:
+        if first:
+            yield first
+        await stall.wait()
+        yield b""
+
+    return body()
+
+
+async def test_a_body_that_stalls_is_cut_off_whatever_length_it_declared(sync: Sync) -> None:
+    """The time a body gets is earned by the bytes that arrive, not by the length it
+    promises: declaring the largest body and sending nothing holds nothing open."""
+    state = sync.app.state.group_sync
+    state.body_idle_seconds = 0.2
     owner = new_member()
     space = await sync.new_space(owner)
     path = f"/v1/spaces/{space}/batches"
     never = asyncio.Event()
+    signed = sign(owner, "POST", path, padded(1024), sync.clock.ms)
+    for declared, sent in (
+        (str(MAX_BATCH_BYTES + 1024), b""),  # the most a body may be, and none of it sent
+        (str(MAX_BATCH_BYTES), padded(512)),  # a little, then nothing
+        (None, padded(512)),  # in chunks, with no length declared
+    ):
+        headers = {**signed, "x-pc-batch": random_id()}
+        if declared is not None:
+            headers["content-length"] = declared
+        began = time.monotonic()
+        answer = await asyncio.wait_for(
+            sync.client.post(path, content=_stalling(sent, never), headers=headers), timeout=5
+        )
+        assert (answer.status_code, answer.json()) == (408, {"error": "too_slow"}), declared
+        assert time.monotonic() - began < 1.5, declared
+    assert await sync.count(SyncBatch, SyncBatch.space_id == space) == 0
+    assert len(state.bodies) == 0
+    never.set()
 
-    async def stalled() -> AsyncIterator[bytes]:
-        yield padded(512)
-        await never.wait()
-        yield padded(512)
+
+async def test_a_slow_but_steady_body_is_accepted(sync: Sync) -> None:
+    """A phone on a slow uplink: bytes keep coming, well above the slowest rate allowed, for
+    much longer than the idle limit. Each byte that arrives earns the body more time."""
+    state = sync.app.state.group_sync
+    state.body_idle_seconds = 0.3
+    owner = new_member()
+    space = await sync.new_space(owner)
+    path = f"/v1/spaces/{space}/batches"
+    batch = padded(16 * 1024, 4)
+
+    async def steady() -> AsyncIterator[bytes]:
+        for start in range(0, len(batch), 1024):  # 1 KiB every 80 ms: about 12 KiB a second
+            await asyncio.sleep(0.08)
+            yield batch[start : start + 1024]
+
+    signed = sign(owner, "POST", path, batch, sync.clock.ms)
+    began = time.monotonic()
+    answer = await sync.client.post(
+        path,
+        content=steady(),
+        headers={**signed, "x-pc-batch": random_id(), "content-length": str(len(batch))},
+    )
+    assert answer.status_code == 201, answer.json()
+    assert time.monotonic() - began > 4 * state.body_idle_seconds
+
+
+async def test_a_body_that_trickles_below_the_slowest_rate_is_cut_off(sync: Sync) -> None:
+    """Never idle, but so slow it would hold the connection for an hour."""
+    state = sync.app.state.group_sync
+    state.body_idle_seconds = 0.3
+    owner = new_member()
+    space = await sync.new_space(owner)
+    path = f"/v1/spaces/{space}/batches"
+    sent = 0
+
+    async def trickle() -> AsyncIterator[bytes]:
+        nonlocal sent
+        while True:  # 32 bytes every 50 ms: 640 bytes a second, against 4 KiB a second
+            await asyncio.sleep(0.05)
+            sent += 32
+            yield bytes(32)
 
     signed = sign(owner, "POST", path, padded(1024), sync.clock.ms)
+    began = time.monotonic()
     answer = await asyncio.wait_for(
-        sync.client.post(path, content=stalled(), headers={**signed, "x-pc-batch": random_id()}),
+        sync.client.post(
+            path,
+            content=trickle(),
+            headers={**signed, "x-pc-batch": random_id(), "content-length": "1024"},
+        ),
         timeout=5,
     )
     assert (answer.status_code, answer.json()) == (408, {"error": "too_slow"})
-    assert await sync.count(SyncBatch, SyncBatch.space_id == space) == 0
+    assert time.monotonic() - began < 1.5
+    assert sent < 1024
+
+
+async def test_only_so_many_bodies_are_received_at_once(make_sync: MakeSync) -> None:
+    """A body that is slow to arrive takes one of a few places, per address and on the
+    instance. With none left it is refused, so held or slow uploads cannot use up what
+    sign-in and the vault need."""
+    sync = await make_sync(group_sync_bodies_per_address=2, group_sync_bodies_per_instance=3)
+    state = sync.app.state.group_sync
+    state.body_free_seconds = 0.05  # how long a body may take before it needs a place
+    owner = new_member()
+    space = await sync.new_space(owner)
+    path = f"/v1/spaces/{space}/batches"
+    release = asyncio.Event()
+
+    def upload(address: str, *, signed: bool = True) -> Any:
+        """A push from ``address`` whose body stalls. Unsigned ones have headers of the
+        right shape and a signature that is not one."""
+        headers = sign(owner if signed else new_member(), "POST", path, b"", sync.clock.ms)
+        if not signed:
+            headers["x-pc-sig"] = "AAAA"
+        headers.update({"x-pc-batch": random_id(), "x-forwarded-for": address})
+        headers["content-length"] = str(MAX_BATCH_BYTES)
+        return sync.client.post(path, content=_stalling(b"", release), headers=headers)
+
+    held = [asyncio.create_task(upload("203.0.113.5", signed=bool(n))) for n in range(2)]
+    await asyncio.sleep(0.2)
+    assert not any(task.done() for task in held)
+    assert len(state.bodies) == 2
+
+    # A third slow body from that address is refused as soon as it would need a place.
+    over = await asyncio.wait_for(upload("203.0.113.5"), timeout=2)
+    assert (over.status_code, over.json()) == (429, {"error": "rate_limited"})
+    # Requests without a body are not held up by it, from the same address either.
+    elsewhere = {"x-forwarded-for": "203.0.113.5"}
+    assert (await sync.call(owner, "GET", f"/v1/spaces/{space}", headers=elsewhere)).status == 200
+
+    # Another address has places of its own, until the instance has none left.
+    held.append(asyncio.create_task(upload("198.51.100.7")))
+    await asyncio.sleep(0.2)
+    assert len(state.bodies) == 3
+    full = await asyncio.wait_for(upload("192.0.2.44"), timeout=2)
+    assert (full.status_code, full.json()) == (429, {"error": "rate_limited"})
+    # The rest of the server is not touched by any of this.
+    assert (await sync.client.get("/health")).status_code == 200
+
+    release.set()
+    answers = await asyncio.gather(*held)
+    assert sorted(a.status_code for a in answers) == [400, 400, 401]  # not padded; no signature
+    assert len(state.bodies) == 0
+    assert (await sync.push(owner, space, padded(1024))).status == 201
+
+
+async def test_bodies_that_arrive_at_once_take_no_place(make_sync: MakeSync) -> None:
+    """Many phones behind one address pushing at the same moment are not held to the few
+    places for slow bodies: a body that is simply there is never counted."""
+    sync = await make_sync(group_sync_bodies_per_address=1, group_sync_bodies_per_instance=1)
+    path = f"/v1/spaces/{random_id()}/batches"
+
+    def upload() -> Any:
+        stranger = new_member()  # refused once the body is read: no such space
+        headers = sign(stranger, "POST", path, padded(4096), sync.clock.ms)
+        return sync.client.post(path, content=padded(4096), headers=headers)
+
+    answers = await asyncio.gather(*(upload() for _ in range(12)))
+    assert [a.status_code for a in answers] == [404] * 12
+    assert len(sync.app.state.group_sync.bodies) == 0
+
+
+async def test_a_body_left_unfinished_gives_its_place_back(sync: Sync) -> None:
+    state = sync.app.state.group_sync
+    state.body_idle_seconds = 0.2
+    state.body_free_seconds = 0.05  # so each of these holds a place before it is cut off
+    owner = new_member()
+    space = await sync.new_space(owner)
+    path = f"/v1/spaces/{space}/batches"
+    never = asyncio.Event()
+    signed = sign(owner, "POST", path, padded(1024), sync.clock.ms)
+    for _ in range(6):  # more than an address may have in flight at once
+        answer = await sync.client.post(
+            path,
+            content=_stalling(padded(100), never),
+            headers={**signed, "content-length": "1024"},
+        )
+        assert answer.status_code == 408
+    status, _ = await _raw_http(
+        sync.app,
+        "POST",
+        path,
+        {**sign(owner, "POST", path, padded(1024), sync.clock.ms), "content-length": "1024"},
+        [{"type": "http.request", "body": padded(512), "more_body": True}],  # then gone
+    )
+    assert status != 500
+    assert len(state.bodies) == 0
     never.set()
 
 
@@ -1800,51 +2003,306 @@ async def test_a_replay_learns_nothing_from_the_headers_that_are_not_signed(sync
         assert (copy.status_code, copy.json()) == (401, {"error": "replay"}), extra
 
 
+async def _made(sync: Sync, owner: Member, jane: Member, space: str, batches: int) -> int:
+    """Make the space, add Jane and push ``batches`` to her. Returns its first cursor."""
+    made = await sync.call(owner, "POST", f"/v1/spaces/{space}", body={"licence": sync.licence()})
+    assert made.status == 201
+    assert (await sync.add(owner, space, jane)).status == 201
+    start = await sync.first(space)
+    for n in range(batches):
+        pushed = await sync.push(owner, space, padded(1024, n % 200), to=jane.key)
+        assert pushed.data["cursor"] == start + n + 1
+    return start
+
+
+async def _phone(
+    sync: Sync, member: Member, space: str, cursor: int, *, lose_first: bool = False
+) -> tuple[int, list[int]]:
+    """The pull loop of the app's ``GroupSync.syncOnce``: take ``next`` as the cursor and
+    stop when ``more`` is false. With ``lose_first`` the first answer never reaches the
+    phone (the connection dropped, or the app was killed before it kept the cursor), so it
+    asks again from where it was. Returns the cursor it keeps and the cursors it got."""
+    got: list[int] = []
+    for _ in range(50):
+        pulled = await sync.pull(member, space, cursor)
+        assert pulled.status == 200, pulled.data
+        if lose_first:
+            lose_first = False
+            continue
+        got += [batch["cursor"] for batch in pulled.data["batches"]]
+        cursor = pulled.data["next"]
+        if not pulled.data["more"]:
+            return cursor, got
+    raise AssertionError("the phone would loop")
+
+
+async def _remade(sync: Sync, owner: Member, jane: Member, space: str, batches: int) -> int:
+    """The owner turns sync off and on again: the space is deleted and made under the same
+    id, and ``batches`` are pushed to Jane, whose phone did not sync in between."""
+    assert (await sync.call(owner, "DELETE", f"/v1/spaces/{space}")).status == 200
+    return await _made(sync, owner, jane, space, batches)
+
+
 async def test_a_cursor_from_before_the_space_was_deleted_and_made_again_starts_over(
     sync: Sync,
 ) -> None:
     owner, jane = new_member(), new_member()
     space = random_id()
-    path = f"/v1/spaces/{space}"
-    licence_body = {"licence": sync.licence()}
+    old_start = await _made(sync, owner, jane, space, 3)
+    kept, got = await _phone(sync, jane, space, 0)
+    assert (kept, got) == (old_start + 3, [old_start + 1, old_start + 2, old_start + 3])
 
-    async def remake(batches: int) -> None:
-        assert (await sync.call(owner, "DELETE", path)).status == 200
-        assert (await sync.call(owner, "POST", path, body=licence_body)).status == 201
-        assert (await sync.add(owner, space, jane)).status == 201
-        for n in range(batches):
-            pushed = await sync.push(owner, space, padded(1024, 50 + n), to=jane.key)
-            assert pushed.data["cursor"] == n + 1
+    # The new space's cursors start somewhere else, so the cursor her phone kept is not one
+    # of its own: she gets everything, and the cursor her phone keeps next is the new one's.
+    start = await _remade(sync, owner, jane, space, 2)
+    assert not start <= kept <= start + 2
+    pulled = await sync.pull(jane, space, since=kept)
+    assert steps(pulled, start) == [1, 2]
+    assert (pulled.data["next"], pulled.data["more"]) == (start + 2, False)
+    assert (await sync.pull(jane, space, since=start + 2)).data["batches"] == []
 
-    assert (await sync.call(owner, "POST", path, body=licence_body)).status == 201
-    await sync.add(owner, space, jane)
-    for n in range(3):
-        assert (await sync.push(owner, space, padded(1024, n), to=jane.key)).status == 201
-    assert (await sync.pull(jane, space)).data["next"] == 3  # Jane's phone keeps 3
-
-    # The owner turns sync off and on again; Jane's phone did not sync in between. Its old
-    # cursor is past anything the new space has given out: she gets everything, and the
-    # cursor her phone keeps next is the new space's.
-    await remake(batches=2)
-    pulled = await sync.pull(jane, space, since=3)
-    assert [b["cursor"] for b in pulled.data["batches"]] == [1, 2]
-    assert (pulled.data["next"], pulled.data["more"]) == (2, False)
-    assert (await sync.pull(jane, space, since=2)).data["batches"] == []
-
-    # The same when the new space has already passed her old cursor: it is still one this
-    # space never gave her.
-    await remake(batches=5)
-    pulled = await sync.pull(jane, space, since=2)
-    assert [b["cursor"] for b in pulled.data["batches"]] == [1, 2, 3, 4, 5]
-    assert pulled.data["next"] == 5
-    # A made-up cursor marks nothing as pulled, so retention keeps what she has not had.
-    await remake(batches=2)
-    await sync.pull(jane, space, since=1_000_000)
+    # A cursor from outside the space's range marks nothing as pulled, whether it is below
+    # where the space starts or beyond what it has given out. Retention keeps her batches.
+    for made_up in (1, start - 1, start + 3, kept, 2**53 - 1):
+        again = await sync.pull(jane, space, since=made_up)
+        assert steps(again, start) == [1, 2], made_up
     async with sync.maker() as session:
         acked = await session.scalar(
             select(SyncMember.acked).where(SyncMember.space_id == space, SyncMember.key == jane.key)
         )
-    assert acked == 0
+    assert acked == start + 2  # only what she asked from with a cursor of this space
+
+
+async def test_a_lost_answer_after_the_space_is_made_again_loses_nothing(sync: Sync) -> None:
+    owner, jane = new_member(), new_member()
+    space = random_id()
+    await _made(sync, owner, jane, space, 3)
+    kept, _ = await _phone(sync, jane, space, 0)
+    start = await _remade(sync, owner, jane, space, 5)
+    # Her phone asks with its old cursor; the answer is lost on the way; it asks again.
+    kept, got = await _phone(sync, jane, space, kept, lose_first=True)
+    assert [c - start for c in got] == [1, 2, 3, 4, 5]
+    assert kept == start + 5
+
+
+async def test_a_failed_pull_after_the_space_is_made_again_loses_nothing(sync: Sync) -> None:
+    """The store fails once while the first pull reads objects. The phone gets a 500, which
+    the app tries again by itself, and asks again with the old cursor."""
+    owner, jane = new_member(), new_member()
+    space = random_id()
+    await _made(sync, owner, jane, space, 3)
+    kept, _ = await _phone(sync, jane, space, 0)
+    start = await _remade(sync, owner, jane, space, 5)
+
+    working = sync.app.state.blob_store
+    failed = False
+
+    class Flaky:
+        async def open(self, key: str) -> Any:
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise OSError("the store hiccups")
+            return await working.open(key)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(working, name)
+
+    sync.app.state.blob_store = Flaky()
+    try:
+        first = await sync.pull(jane, space, kept)
+        assert (first.status, first.data) == (500, {"error": "server_error"})
+        kept, got = await _phone(sync, jane, space, kept)
+    finally:
+        sync.app.state.blob_store = working
+    assert [c - start for c in got] == [1, 2, 3, 4, 5]
+
+
+async def test_a_second_phone_after_the_space_is_made_again_gets_everything_too(
+    sync: Sync,
+) -> None:
+    owner, jane = new_member(), new_member()
+    space = random_id()
+    old_start = await _made(sync, owner, jane, space, 4)
+    one_kept, _ = await _phone(sync, jane, space, 0)  # one of her phones is at the fourth
+    other_kept = old_start + 2  # the other stopped at the second
+    start = await _remade(sync, owner, jane, space, 5)
+    for old in (one_kept, other_kept):
+        kept, got = await _phone(sync, jane, space, old)
+        assert [c - start for c in got] == [1, 2, 3, 4, 5]
+        assert kept == start + 5
+
+
+async def test_a_lost_first_page_after_the_space_is_made_again_loses_nothing(
+    make_sync: MakeSync,
+) -> None:
+    sync = await make_sync(
+        group_sync_key_pushes_per_minute=1000,
+        group_sync_key_requests_per_minute=1000,
+        group_sync_address_requests_per_minute=5000,
+    )
+    owner, jane = new_member(), new_member()
+    space = random_id()
+    await _made(sync, owner, jane, space, 7)
+    kept, _ = await _phone(sync, jane, space, 0)
+    start = await _remade(sync, owner, jane, space, 130)
+    kept, got = await _phone(sync, jane, space, kept, lose_first=True)
+    assert [c - start for c in got] == list(range(1, 131))
+    assert kept == start + 130
+
+
+async def test_ordinary_sequences_of_one_phone_are_untouched_by_the_cursor_rule(
+    make_sync: MakeSync,
+) -> None:
+    sync = await make_sync(
+        group_sync_key_pushes_per_minute=1000, group_sync_key_requests_per_minute=1000
+    )
+    owner, jane = new_member(), new_member()
+    space = random_id()
+    start = await _made(sync, owner, jane, space, 3)
+    # A lost answer and a retry, in the same space.
+    kept, got = await _phone(sync, jane, space, 0, lose_first=True)
+    assert (kept - start, [c - start for c in got]) == (3, [1, 2, 3])
+    # Nothing new, asked several times.
+    for _ in range(3):
+        assert await _phone(sync, jane, space, kept) == (start + 3, [])
+    # Batches that are not for her move her cursor past them; so do her own.
+    assert (await sync.push(jane, space, padded(1024))).status == 201
+    assert (await sync.push(owner, space, padded(1024), to=owner.key)).status == 201
+    kept, got = await _phone(sync, jane, space, kept)
+    assert (kept - start, got) == (5, [])
+    # A phone restored from a backup holds an older cursor: it gets those again, no more.
+    restored, got = await _phone(sync, jane, space, start + 1)
+    assert (restored - start, [c - start for c in got]) == (5, [2, 3])
+    # The cursor a new member is told to start from is one of the space's own.
+    assert (await _phone(sync, jane, space, start))[1] == [start + 1, start + 2, start + 3]
+    # Removed and added again in the same space: she carries on from her cursor.
+    removed = await sync.call(owner, "DELETE", f"/v1/spaces/{space}/members/{jane.key}")
+    assert removed.status == 200
+    assert (await sync.push(owner, space, padded(1024))).status == 201  # 6, while she is out
+    assert (await sync.add(owner, space, jane)).status == 201
+    assert (await sync.push(owner, space, padded(1024), to=jane.key)).status == 201  # 7
+    kept, got = await _phone(sync, jane, space, kept)
+    assert (kept - start, [c - start for c in got]) == (7, [6, 7])
+    # Retention removes what she has pulled; her next syncs carry on.
+    async with sync.maker() as session:
+        await service.purge(session, now_ms=sync.clock.ms + 1, min_keep_ms=0)
+    assert (await sync.push(owner, space, padded(1024), to=jane.key)).status == 201  # 8
+    kept, got = await _phone(sync, jane, space, kept)
+    assert (kept - start, [c - start for c in got]) == (8, [8])
+    # A phone starting again after retention: nothing to fetch again, no loop, no error.
+    assert (await _phone(sync, jane, space, 0))[0] == start + 8
+
+
+class _Phones:
+    """One shared space and one phone for each of four members, driven at random: what each
+    phone keeps and has been given, and what its member is owed."""
+
+    def __init__(self, sync: Sync, seed: int) -> None:
+        self.sync = sync
+        # Seeded, so a failing run can be run again as it was. Nothing here is a secret.
+        self.rnd = random.Random(seed)  # noqa: S311
+        self.owner = new_member()
+        self.others = [new_member() for _ in range(3)]
+        self.everyone = [self.owner, *self.others]
+        self.space = random_id()
+        self.path = f"/v1/spaces/{self.space}"
+        self.on_server: set[str] = set()
+        self.cursor = {m.key: 0 for m in self.everyone}  # the cursor each phone keeps
+        # Batch ids sent to each member since they were last added, and those their phone has.
+        self.owed: dict[str, list[str]] = {m.key: [] for m in self.everyone}
+        self.got: dict[str, set[str]] = {m.key: set() for m in self.everyone}
+
+    async def make(self) -> None:
+        body = {"licence": self.sync.licence()}
+        assert (await self.sync.call(self.owner, "POST", self.path, body=body)).status == 201
+        self.on_server = {self.owner.key}
+        self.owed = {key: [] for key in self.owed}
+        self.cursor[self.owner.key] = 0  # the owner's phone clears its own on turning sync off
+
+    async def phone(self, member: Member, *, lossy: bool = True) -> None:
+        """One sync of ``member``'s phone, as the app does it. When ``lossy``, an answer now
+        and then never arrives and the phone asks again from the cursor it kept."""
+        for _ in range(60):
+            pulled = await self.sync.pull(member, self.space, self.cursor[member.key])
+            if pulled.status == 404:
+                self.cursor[member.key] = 0  # the app clears the cursor on not_found
+                return
+            if pulled.status == 403:
+                return  # waiting to be added; the cursor is kept
+            assert pulled.status == 200, (pulled.status, pulled.data)
+            if lossy and self.rnd.random() < 0.15:
+                continue
+            self.got[member.key].update(batch["id"] for batch in pulled.data["batches"])
+            self.cursor[member.key] = pulled.data["next"]
+            if not pulled.data["more"]:
+                return
+        raise AssertionError("the phone would loop")
+
+    async def remake(self) -> None:
+        assert (await self.sync.call(self.owner, "DELETE", self.path)).status == 200
+        for member in self.others:  # some phones notice the space is gone, some do not
+            if self.rnd.random() < 0.4:
+                await self.phone(member)
+        await self.make()
+
+    async def add(self) -> None:
+        member = self.rnd.choice(self.others)
+        added = await self.sync.add(self.owner, self.space, member)
+        assert added.status in (200, 201), added.data
+        if added.status == 201:
+            self.on_server.add(member.key)
+            self.owed[member.key] = []
+
+    async def remove(self) -> None:
+        member = self.rnd.choice(self.others)
+        path = f"{self.path}/members/{member.key}"
+        assert (await self.sync.call(self.owner, "DELETE", path)).status == 200
+        self.on_server.discard(member.key)
+        self.owed[member.key] = []
+
+    async def push(self) -> None:
+        sender, to = self.rnd.sample(self.everyone, 2)
+        if sender.key in self.on_server and to.key in self.on_server:
+            batch_id = random_id()
+            batch = padded(self.rnd.choice([1024, 2048, 4096]), self.rnd.randrange(250))
+            pushed = await self.sync.push(sender, self.space, batch, batch_id=batch_id, to=to.key)
+            assert pushed.status == 201, pushed.data
+            self.owed[to.key].append(batch_id)
+
+    async def sync_one(self) -> None:
+        await self.phone(self.rnd.choice(self.everyone))
+
+    async def purge(self) -> None:
+        async with self.sync.maker() as session:
+            await service.purge(session, now_ms=self.sync.clock.ms + 1, min_keep_ms=0)
+        self.sync.clock.ms += 5
+
+    def missing(self, member: Member) -> list[str]:
+        if member.key not in self.on_server:
+            return []
+        return [batch for batch in self.owed[member.key] if batch not in self.got[member.key]]
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+async def test_random_sequences_lose_no_batch(make_sync: MakeSync, seed: int) -> None:
+    """Pushes, syncs, members added and removed, the space deleted and made again, the
+    purge, and answers that never arrive, in a random order. Each phone must end with every
+    batch sent to its member since the member was last added."""
+    sync = await make_sync(
+        group_sync_key_pushes_per_minute=100_000,
+        group_sync_key_requests_per_minute=100_000,
+        group_sync_address_requests_per_minute=1_000_000,
+    )
+    phones = _Phones(sync, seed)
+    await phones.make()
+    steps_ = [phones.push, phones.sync_one, phones.add, phones.remove, phones.remake, phones.purge]
+    for _ in range(200):
+        await phones.rnd.choices(steps_, [45, 30, 10, 5, 4, 6])[0]()
+    for member in phones.everyone:
+        await phones.phone(member, lossy=False)
+        missing = phones.missing(member)
+        assert not missing, f"{len(missing)} batches never reached a phone"
 
 
 async def test_a_batch_whose_object_is_missing_is_not_skipped(sync: Sync) -> None:
@@ -1854,15 +2312,16 @@ async def test_a_batch_whose_object_is_missing_is_not_skipped(sync: Sync) -> Non
     for n in range(3):
         assert (await sync.push(owner, space, padded(1024, n), to=jane.key)).status == 201
     keys = await sync.object_keys(space)
+    start = await sync.first(space)
     lost = await sync.stored(keys[1])
     assert lost is not None
     await sync.store.delete(keys[1])  # the store lost it, or the server reads another store
 
     # What comes before the gap is delivered; the gap itself is an error, not a skip.
     pulled = await sync.pull(jane, space)
-    assert [b["cursor"] for b in pulled.data["batches"]] == [1]
-    assert (pulled.data["next"], pulled.data["more"]) == (1, True)
-    stuck = await sync.pull(jane, space, since=1)
+    assert steps(pulled, start) == [1]
+    assert (pulled.data["next"], pulled.data["more"]) == (start + 1, True)
+    stuck = await sync.pull(jane, space, since=start + 1)
     assert (stuck.status, stuck.data) == (500, {"error": "server_error"})
     assert await sync.count(SyncBatch, SyncBatch.space_id == space) == 3
 
@@ -1870,9 +2329,112 @@ async def test_a_batch_whose_object_is_missing_is_not_skipped(sync: Sync) -> Non
         yield lost
 
     await sync.store.put(keys[1], one_chunk())  # the object is back
-    rest = await sync.pull(jane, space, since=1)
-    assert [b["cursor"] for b in rest.data["batches"]] == [2, 3]
-    assert (rest.data["next"], rest.data["more"]) == (3, False)
+    rest = await sync.pull(jane, space, since=start + 1)
+    assert steps(rest, start) == [2, 3]
+    assert (rest.data["next"], rest.data["more"]) == (start + 3, False)
+
+
+async def test_lost_batches_are_counted_and_dropped_only_when_asked(sync: Sync) -> None:
+    """What ``ngome-purge lost-batches`` does: the way out when an object is truly gone."""
+    owner, jane = new_member(), new_member()
+    space = random_id()
+    start = await _made(sync, owner, jane, space, 4)
+    keys = await sync.object_keys(space)
+    await sync.store.delete(keys[1])
+
+    async with sync.maker() as session:
+        found = await repair.lost_batches(session, sync.store)
+    assert found == repair.LostBatches(checked=4, lost=1, dropped=0)
+    assert await sync.count(SyncBatch, SyncBatch.space_id == space) == 4
+    # Her phone gets the first and is then stopped at the gap, each time it syncs.
+    pulled = await sync.pull(jane, space)
+    assert (steps(pulled, start), pulled.data["more"]) == ([1], True)
+    assert (await sync.pull(jane, space, start + 1)).status == 500
+
+    async with sync.maker() as session:
+        dropped = await repair.lost_batches(session, sync.store, drop=True)
+    assert dropped == repair.LostBatches(checked=4, lost=1, dropped=1)
+    assert await sync.count(SyncBatch, SyncBatch.space_id == space) == 3
+    # With the row gone her phone carries on past it.
+    kept, got = await _phone(sync, jane, space, start + 1)
+    assert ([c - start for c in got], kept) == ([3, 4], start + 4)
+
+    # Most objects missing is what the wrong blob store looks like: nothing is dropped.
+    for key in (keys[0], keys[2]):
+        await sync.store.delete(key)
+    async with sync.maker() as session:
+        with pytest.raises(repair.WrongStoreError):
+            await repair.lost_batches(session, sync.store, drop=True)
+    assert await sync.count(SyncBatch, SyncBatch.space_id == space) == 3
+    async with sync.maker() as session:
+        forced = await repair.lost_batches(session, sync.store, drop=True, even_if_most=True)
+    assert forced == repair.LostBatches(checked=3, lost=2, dropped=2)
+    assert await sync.count(SyncBatch, SyncBatch.space_id == space) == 1
+
+
+def test_the_purge_command_counts_lost_batches_and_refuses_the_wrong_store(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = "k" * 43
+
+    async def seed() -> None:
+        engine = create_engine(settings.database_url)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with create_sessionmaker(engine)() as session:
+            space = random_id()
+            session.add(
+                SyncSpace(id=space, owner_key=key, valid_until=1, first_cursor=5, last_cursor=7)
+            )
+            await session.flush()
+            for cursor in (6, 7):  # two batches whose objects were never stored
+                session.add(
+                    SyncBatch(
+                        space_id=space,
+                        cursor=cursor,
+                        batch_id=random_id(),
+                        author=key,
+                        recipient=None,
+                        size=1024,
+                        hash="h" * 43,
+                        at=1,
+                        object_key=f"sync/{secrets.token_hex(16)}",
+                    )
+                )
+            await session.commit()
+        await engine.dispose()
+
+    async def batches() -> int:
+        engine = create_engine(settings.database_url)
+        async with create_sessionmaker(engine)() as session:
+            total = await session.scalar(select(func.count()).select_from(SyncBatch))
+        await engine.dispose()
+        return total or 0
+
+    asyncio.run(seed())
+    for name in ("database_url", "jwt_secret", "contact_pepper"):
+        value = getattr(settings, name)
+        raw = value.get_secret_value() if hasattr(value, "get_secret_value") else value
+        monkeypatch.setenv(f"NGOME_{name.upper()}", raw)
+    monkeypatch.setenv("NGOME_ENVIRONMENT", "test")
+    monkeypatch.setenv("NGOME_LOG_JSON", "false")
+    get_settings.cache_clear()
+    try:
+        retention.main(["lost-batches"])  # counts, deletes nothing
+        assert asyncio.run(batches()) == 2
+        logged = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)  # without colours
+        assert "sync.lost_batches" in logged
+        assert "checked=2" in logged
+        assert "lost=2" in logged
+        with pytest.raises(SystemExit) as refused:
+            retention.main(["lost-batches", "--drop"])  # every object missing: the wrong store
+        assert refused.value.code == 2
+        assert asyncio.run(batches()) == 2
+        assert "NGOME_VAULT_BLOB_STORE" in capsys.readouterr().err
+        retention.main(["lost-batches", "--drop", "--even-if-most"])
+        assert asyncio.run(batches()) == 0
+    finally:
+        get_settings.cache_clear()
 
 
 async def test_a_batch_deleted_while_a_pull_reads_it_is_passed_over(sync: Sync) -> None:
@@ -1903,9 +2465,10 @@ async def test_a_batch_deleted_while_a_pull_reads_it_is_passed_over(sync: Sync) 
         pulled = await sync.pull(jane, space)
     finally:
         sync.app.state.blob_store = working
+    start = await sync.first(space)
     assert pulled.status == 200
-    assert [b["cursor"] for b in pulled.data["batches"]] == [1, 3]
-    assert (pulled.data["next"], pulled.data["more"]) == (3, False)
+    assert steps(pulled, start) == [1, 3]
+    assert (pulled.data["next"], pulled.data["more"]) == (start + 3, False)
 
 
 def _downgrade(connection: Any, revision: str) -> None:
@@ -1928,7 +2491,9 @@ async def test_undoing_the_migration_queues_every_object_for_deletion(
         await upgrade_to_head(engine, ALEMBIC_INI)
         async with create_sessionmaker(engine)() as session:
             space = random_id()
-            session.add(SyncSpace(id=space, owner_key=key, valid_until=1, last_cursor=1))
+            session.add(
+                SyncSpace(id=space, owner_key=key, valid_until=1, first_cursor=0, last_cursor=1)
+            )
             await session.flush()
             session.add(
                 SyncBatch(

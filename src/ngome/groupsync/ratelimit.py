@@ -37,3 +37,34 @@ class RateLimiter:
 
     def __len__(self) -> int:
         return len(self._buckets)
+
+
+class InFlight:
+    """How many of something are going on right now, for one key and in all. In memory, so
+    per instance, like the buckets above."""
+
+    def __init__(self, per_key: int, in_all: int) -> None:
+        self._per_key = per_key
+        self._in_all = in_all
+        self._by_key: dict[str, int] = {}
+        self._count = 0
+
+    def enter(self, key: str) -> bool:
+        """Take a place for ``key``, or return False when it or the instance has none left."""
+        mine = self._by_key.get(key, 0)
+        if self._count >= self._in_all or mine >= self._per_key:
+            return False
+        self._by_key[key] = mine + 1
+        self._count += 1
+        return True
+
+    def leave(self, key: str) -> None:
+        mine = self._by_key.get(key, 0)
+        if mine <= 1:
+            self._by_key.pop(key, None)
+        else:
+            self._by_key[key] = mine - 1
+        self._count = max(0, self._count - 1)
+
+    def __len__(self) -> int:
+        return self._count
