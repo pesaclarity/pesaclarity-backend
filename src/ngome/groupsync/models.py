@@ -21,8 +21,8 @@ NONCE_DIGEST_BYTES = 32
 
 
 class SyncSpace(Base):
-    """One shared space: its owner's key, how long the owner's licence lasts, and the last
-    cursor given to a batch. Only "valid until" is kept from the licence."""
+    """One shared space: its owner's key, how long the owner's licence lasts, and the range
+    of cursors it has given to batches. Only "valid until" is kept from the licence."""
 
     __tablename__ = "sync_spaces"
 
@@ -30,9 +30,12 @@ class SyncSpace(Base):
     id: Mapped[str] = mapped_column(String(ID_LENGTH), primary_key=True)
     owner_key: Mapped[str] = mapped_column(String(KEY_LENGTH))
     valid_until: Mapped[int] = mapped_column(BigInteger)
-    # Raised by one, under a row lock, for each new batch: cursors are never reused, and a
-    # lower cursor is always committed before a higher one.
-    last_cursor: Mapped[int] = mapped_column(BigInteger, default=0)
+    # Where this space's cursors start: a random number, so a cursor a phone kept from a
+    # space that was deleted and made again under the same id is outside the new one's range.
+    first_cursor: Mapped[int] = mapped_column(BigInteger)
+    # Starts at ``first_cursor`` and is raised by one, under a row lock, for each new batch:
+    # cursors are never reused, and a lower cursor is always committed before a higher one.
+    last_cursor: Mapped[int] = mapped_column(BigInteger)
 
 
 class SyncMember(Base):
@@ -47,10 +50,7 @@ class SyncMember(Base):
     added_at: Mapped[int] = mapped_column(BigInteger)
     # The cursor they say they hold everything up to (the highest ``since`` they pulled
     # from). Retention counts on it.
-    acked: Mapped[int] = mapped_column(BigInteger, default=0)
-    # The furthest cursor a pull may have answered them with. A ``since`` beyond it is not
-    # from this space as it is now (the space was deleted and made again), and starts over.
-    served: Mapped[int] = mapped_column(BigInteger, default=0)
+    acked: Mapped[int] = mapped_column(BigInteger)
 
 
 class SyncBatch(Base):

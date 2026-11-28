@@ -226,6 +226,20 @@ class Settings(BaseSettings):
         description="Requests to the group sync routes from one address, per instance. The "
         "address is only a key in memory and is never stored or logged.",
     )
+    group_sync_bodies_per_address: int = Field(
+        default=4,
+        ge=1,
+        le=1000,
+        description="Places for request bodies that take more than a second to arrive, for "
+        "one address on one instance. With none left a slow body is refused (rate_limited).",
+    )
+    group_sync_bodies_per_instance: int = Field(
+        default=16,
+        ge=1,
+        le=1000,
+        description="The same places on one instance in all, so slow or stalled uploads "
+        "cannot take the instance's capacity from sign-in and the vault.",
+    )
     retention_sync_batch_days: int = Field(
         default=90,
         ge=1,
