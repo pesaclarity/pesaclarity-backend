@@ -322,7 +322,22 @@ async def test_a_next_token_that_is_already_a_token_is_not_taken(
     assert kept.json()["device_id"] == other["device_id"]
 
 
-@pytest.mark.parametrize("bad", ["short", "x" * 42, "has spaces " + "x" * 43, "x" * 129])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "short",
+        "x" * 42,
+        "has spaces " + "x" * 32,
+        # Not what 32 bytes encode to: the last character carries only 4 bits.
+        "x" * 43,
+        NEXT[:-1] + "B",
+        # Longer, padded, or the other base64 alphabet.
+        secrets.token_urlsafe(33),
+        NEXT + "=",
+        NEXT[:-2] + "+A",
+        "x" * 129,
+    ],
+)
 async def test_a_malformed_next_token_is_refused_and_changes_nothing(
     client: httpx.AsyncClient, mail: FakeMail, bad: str
 ) -> None:
@@ -332,6 +347,35 @@ async def test_a_malformed_next_token_is_refused_and_changes_nothing(
 
     assert refused.status_code == 422
     assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+
+
+async def test_a_next_token_of_the_shape_the_app_makes_is_taken(
+    client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    """32 random bytes as unpadded URL-safe base64, as both the app and ``token_urlsafe`` make."""
+    tokens = await sign_in(client, mail)
+    for _ in range(20):
+        next_token = secrets.token_urlsafe(32)
+        rotated = await _refresh(client, tokens["refresh_token"], next_token)
+        assert rotated.status_code == 200
+        assert rotated.json()["refresh_token"] == next_token
+        tokens = rotated.json()
+
+
+async def test_asking_again_stops_when_the_next_token_expires(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    tokens = await sign_in(client, mail)
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
+    async with app.state.sessionmaker() as session:
+        newest = await session.scalar(
+            select(RefreshToken).where(RefreshToken.token_hash == hash_refresh_token(NEXT))
+        )
+        assert newest is not None
+        newest.expires_at = utcnow() - timedelta(seconds=1)
+        await session.commit()
+
+    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 401
 
 
 @pytest.mark.parametrize(("hours_ago", "answered"), [(167, True), (168, False)])

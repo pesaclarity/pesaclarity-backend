@@ -30,10 +30,16 @@ class GoogleSignInRequest(BaseModel):
 
 class RefreshRequest(BaseModel):
     refresh_token: str = Field(min_length=1, max_length=256)
-    # The token the app rotates to, made on the phone: at least the 32 random bytes of ours,
-    # URL-safe. Lets the app ask again when our answer never reached it.
+    # The token the app rotates to, made on the phone, which lets it ask again when our
+    # answer never reached it. Exactly the shape the app makes and ``new_refresh_token``
+    # makes here: 32 bytes as unpadded URL-safe base64, 43 characters, of which the last
+    # carries 4 bits. Only the shape can be checked: that the bytes were random is the
+    # app's responsibility (``hash_refresh_token``).
     next_refresh_token: str | None = Field(
-        default=None, min_length=43, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"
+        default=None,
+        min_length=43,
+        max_length=43,
+        pattern=r"^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
     )
 
 
