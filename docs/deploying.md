@@ -154,7 +154,7 @@ The routes under `/v1/spaces` ship with the server (README, "Group sync"). Until
    ```
 
 2. **Object storage first.** Batches go to the blob store the vault uses. The server reads from one store at a time, so [add R2](#adding-r2) before the first space is made; batches left in Postgres could not be read after the move.
-3. **The purge job's image.** The daily purge now also deletes old nonces, batches everyone has pulled once they are 90 days old, and objects left by a push that died. Point it at the new image (see "After a deploy: the jobs' image").
+3. **The purge job's image.** The daily purge now also deletes old nonces, batches everyone has pulled once they are 90 days old (at once in a space over half its quota), batches waiting only for members who have not pulled for 180 days, objects left by a push that died, and the rows of licences that ran out and hold no space. Point it at the new image (see "After a deploy: the jobs' image"). It has to run daily for the quotas below to make room.
 4. **The licence key.** Make the pair on your own machine, and keep the private key file offline; it goes nowhere near GitHub or Cloud Run until the licence issuer (decision 0032) needs it. The public key is not a secret, so it is a plain variable and needs no change to the Sync settings workflow:
 
    ```sh
@@ -168,6 +168,25 @@ The routes under `/v1/spaces` ship with the server (README, "Group sync"). Until
 The limits (`NGOME_GROUP_SYNC_KEY_REQUESTS_PER_MINUTE`, `NGOME_GROUP_SYNC_KEY_PUSHES_PER_MINUTE`, `NGOME_GROUP_SYNC_ADDRESS_REQUESTS_PER_MINUTE`) are kept in each instance's memory, so with the service's maximum of 3 instances a caller can get up to three times each. Many phones can share one address on a mobile network; raise the per-address limit if phones report `rate_limited`.
 
 Slow uploads are capped as well. A body that has not all arrived after one second needs one of a few places: `NGOME_GROUP_SYNC_BODIES_PER_ADDRESS` (4) for one address and `NGOME_GROUP_SYNC_BODIES_PER_INSTANCE` (16) on an instance. With none left it gets `rate_limited`, which the app tries again. Keep the second well under the service's concurrency (80 requests an instance by default), since its job is to leave room for sign-in and the vault when uploads are slow or held open. A body is cut off after 10 seconds with nothing arriving, or when it falls behind 4 KiB a second, so the largest batch (1 MiB) needs up to about 270 seconds: leave the service's request timeout at its default of 300 seconds or more.
+
+### Quotas (decision 0038)
+
+Sync shares the database, the blob store and each instance's memory with sign-in and the vault, so one licence and one space can take only so much. Each limit is a plain variable in GitHub's `production` environment (no secret, so no change to the Sync settings workflow), applied with **Sync settings**:
+
+| Variable | Default | What it bounds | Past it |
+| --- | --- | --- | --- |
+| `NGOME_GROUP_SYNC_SPACES_PER_LICENCE` | 10 | Spaces one licence holds at once | `409 too_many_spaces` on making a space, or on a renewal that would move one onto a full licence |
+| `NGOME_GROUP_SYNC_MAX_SPACE_BATCHES` | 20000 | Batches one space stores: Postgres rows of about 560 bytes, so about 11 MB a space | `409 storage_full` on push; pulls go on |
+| `NGOME_GROUP_SYNC_MAX_SPACE_BYTES` | 268435456 (256 MiB) | Padded bytes one space stores in the blob store | `409 storage_full` on push; pulls go on |
+| `NGOME_GROUP_SYNC_PULLS_PER_KEY` | 2 | Pulls at once for one member key in a space, per instance | `503 busy`; the app tries again |
+| `NGOME_GROUP_SYNC_PULLS_PER_INSTANCE` | 8 | Pulls at once on an instance, each holding up to about 8 MiB (4 MiB of batches and their base64) while it reads them and builds its answer | `503 busy` |
+| `NGOME_RETENTION_SYNC_ABSENT_MEMBER_DAYS` | 180 | How long the purge waits for a member who does not pull | Their batches go once 90 days old; their next pull answers `"missed": true` |
+
+So one licence holds at most about 110 MB of Postgres and 2.5 GiB of R2 at the defaults, and 8 pulls hold at most about 70 MiB of an instance's 512 MiB. A built answer (up to about 5.4 MiB) then waits in memory until the phone has it, which the places do not count; the service's concurrency (80 requests an instance) bounds that, as for every route. A space over half of either of its two storage quotas has what everyone has pulled deleted by the next purge without the usual 90 days.
+
+The server counts a licence by a keyed digest (HMAC-SHA256 with a key derived from `NGOME_CONTACT_PEPPER`), never the licence or the account in it. That is one more reason the pepper must never change: a new one would give every licence a new digest, and the spaces already made would no longer count against their licence until renewed.
+
+The release with these quotas migrates to `0011`, which adds `sync_licences` and the counts. It works them out for spaces that are already there; those count on no licence until their next renewal. While the previous release still serves during the deploy, what it writes is not counted, so deploy it before group sync is turned on, as now.
 
 ### A batch whose object is gone
 
@@ -191,7 +210,7 @@ Slow uploads are capped as well. A body that has not all arrived after one secon
    gcloud run jobs execute "$CLOUD_RUN_PURGE_JOB" --region "$GCP_REGION" --args lost-batches,--drop --wait
    ```
 
-   The log then says `dropped=…`. Each dropped batch is an update that will never reach the member it was for; nothing on the server says who that is. Their phones carry on from the next batch at their next sync. If more than half of all batches have no object the command deletes nothing and exits with 2, because that is what the wrong store looks like: go back to step 1. Only when you are sure the store is right, add `--even-if-most` (`--args lost-batches,--drop,--even-if-most`).
+   The log then says `dropped=…`. Each dropped batch is an update that will never reach the member it was for. The log does not say who that is; the member's next pull answers `"missed": true` (decision 0038), and their phone carries on from the next batch. If more than half of all batches have no object the command deletes nothing and exits with 2, because that is what the wrong store looks like: go back to step 1. Only when you are sure the store is right, add `--even-if-most` (`--args lost-batches,--drop,--even-if-most`).
 
 To try it against a test build of the app, mint a licence with the private key (`uv run ngome-licence-key mint --key-file licence.key --days 30`). The app has no place to hold a licence yet (decision 0032), so a test build needs a small change to send it.
 

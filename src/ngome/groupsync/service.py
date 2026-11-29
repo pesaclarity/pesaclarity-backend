@@ -33,6 +33,14 @@ phone asks.
 Batch bytes go to the blob store before their row, so a row never points at a missing
 object. The object key is noted first (``sync_pending_blobs``), so an object whose push died
 half way is found and deleted by the purge.
+
+Quotas (decision 0038). A licence holds so many spaces: its row in ``sync_licences``, keyed
+by the licence's digest, counts them, and is locked while a space is made, renewed onto it
+or deleted, so two spaces made at once with one licence are counted one after the other. A
+space stores so many batches and bytes: its row counts both, changed under the space's row
+lock with each batch that comes or goes, so a push is checked without counting anything.
+Locks are always taken space first, then licences in the order of their digests, which is
+what keeps two of these from waiting on each other.
 """
 
 import hashlib
@@ -43,7 +51,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ngome.core.config import Settings
@@ -51,7 +59,14 @@ from ngome.core.logging import get_logger
 from ngome.core.security import utcnow
 from ngome.db.upsert import insert_for
 from ngome.groupsync.licence import Ed25519LicenceVerifier, LicenceVerifier
-from ngome.groupsync.models import SyncBatch, SyncMember, SyncNonce, SyncPendingBlob, SyncSpace
+from ngome.groupsync.models import (
+    SyncBatch,
+    SyncLicence,
+    SyncMember,
+    SyncNonce,
+    SyncPendingBlob,
+    SyncSpace,
+)
 from ngome.groupsync.protocol import (
     BODY_FREE_SECONDS,
     BODY_IDLE_SECONDS,
@@ -71,7 +86,7 @@ from ngome.groupsync.protocol import (
     sha256_b64url,
 )
 from ngome.groupsync.ratelimit import InFlight, RateLimiter
-from ngome.groupsync.retention import BatchRow, expired_batches
+from ngome.groupsync.retention import BatchRow, expired_batches, missed_by
 from ngome.vault.models import BlobDeletion
 from ngome.vault.storage import BlobNotFoundError, BlobStore
 
@@ -90,6 +105,10 @@ NONCE_SWEEP_MARGIN_MS = 60_000
 DELETE_NOW_SECONDS = 8.0
 _DELETE_CHUNK = 100
 _PURGE_CHUNK = 500
+DAY_MS = 24 * 60 * 60_000
+# A licence's row is dropped by the purge only once the licence ran out this long ago, so an
+# instance whose clock is a little behind cannot be holding it for a new space meanwhile.
+LICENCE_ROW_MARGIN_MS = DAY_MS
 
 
 class RefusedError(Exception):
@@ -131,6 +150,13 @@ class GroupSync:
     # Bodies that are taking their time to arrive, per caller's address and on this
     # instance in all.
     bodies: InFlight
+    # Pulls going on, per member key in each space and on this instance in all: each holds
+    # what it read from the blob store until its answer is made.
+    pulls: InFlight
+    # The quotas: spaces one licence may hold, and what one space may store.
+    spaces_per_licence: int = 10
+    max_space_batches: int = 20_000
+    max_space_bytes: int = 256 * 1024 * 1024
     clock: Callable[[], int] = wall_clock_ms
     first_cursor: Callable[[], int] = random_first_cursor
     # A body is cut off after this long with nothing arriving, or when it has fallen
@@ -147,13 +173,31 @@ class GroupSync:
         pushes = settings.group_sync_key_pushes_per_minute
         per_address = settings.group_sync_address_requests_per_minute
         return cls(
-            licences=Ed25519LicenceVerifier(settings.licence_public_key),
+            licences=Ed25519LicenceVerifier(
+                settings.licence_public_key,
+                # The pepper never changes (the settings sync refuses a new one), and a
+                # digest has to stay the same for as long as a licence lasts.
+                digest_key=settings.contact_pepper.get_secret_value().encode(),
+            ),
             requests=RateLimiter(per_key, per_key),
             pushes=RateLimiter(pushes, pushes),
             addresses=RateLimiter(per_address, per_address),
             bodies=InFlight(
                 settings.group_sync_bodies_per_address, settings.group_sync_bodies_per_instance
             ),
+            pulls=InFlight(
+                settings.group_sync_pulls_per_key, settings.group_sync_pulls_per_instance
+            ),
+            spaces_per_licence=settings.group_sync_spaces_per_licence,
+            max_space_batches=settings.group_sync_max_space_batches,
+            max_space_bytes=settings.group_sync_max_space_bytes,
+        )
+
+    def has_room(self, space: "_Space", size: int) -> bool:
+        """Whether ``space`` can store one more batch of ``size`` bytes."""
+        return (
+            space.stored_batches + 1 <= self.max_space_batches
+            and space.stored_bytes + size <= self.max_space_bytes
         )
 
     def nonce_sweep_due(self, now_ms: int) -> bool:
@@ -188,28 +232,61 @@ class _Space:
     valid_until: int
     first_cursor: int
     last_cursor: int
+    licence: bytes | None
+    stored_batches: int
+    stored_bytes: int
 
     def gave_out(self, cursor: int) -> bool:
         """Whether ``cursor`` is one this space, as it is now, can have handed to a phone."""
         return self.first_cursor <= cursor <= self.last_cursor
 
 
+_SPACE_COLUMNS = (
+    SyncSpace.owner_key,
+    SyncSpace.valid_until,
+    SyncSpace.first_cursor,
+    SyncSpace.last_cursor,
+    SyncSpace.licence,
+    SyncSpace.stored_batches,
+    SyncSpace.stored_bytes,
+)
+
+
+def _space_of(row: Any) -> _Space:
+    return _Space(
+        owner=row.owner_key,
+        valid_until=row.valid_until,
+        first_cursor=row.first_cursor,
+        last_cursor=row.last_cursor,
+        licence=row.licence,
+        stored_batches=row.stored_batches,
+        stored_bytes=row.stored_bytes,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _Member:
     acked: int
+    pulled_on: int
+    missed_upto: int
+
+
+_MEMBER_COLUMNS = (SyncMember.acked, SyncMember.pulled_on, SyncMember.missed_upto)
+
+
+def _member_of(row: Any) -> _Member:
+    return _Member(acked=row.acked, pulled_on=row.pulled_on, missed_upto=row.missed_upto)
 
 
 # ------------------------------------------------------------ shared checks
 
 
 async def _space(session: AsyncSession, space_id: str, *, lock: bool = False) -> _Space | None:
-    query = select(
-        SyncSpace.owner_key, SyncSpace.valid_until, SyncSpace.first_cursor, SyncSpace.last_cursor
-    ).where(SyncSpace.id == space_id)
+    query = select(*_SPACE_COLUMNS).where(SyncSpace.id == space_id)
     if lock:
         query = query.with_for_update()
     row = (await session.execute(query)).first()
-    return None if row is None else _Space(*row)
+    return None if row is None else _space_of(row)
 
 
 async def _is_member(session: AsyncSession, space_id: str, key: str) -> bool:
@@ -235,23 +312,16 @@ async def _member_space(
         if space is not None:
             row = (
                 await session.execute(
-                    select(SyncMember.acked).where(
+                    select(*_MEMBER_COLUMNS).where(
                         SyncMember.space_id == call.space, SyncMember.key == call.signer
                     )
                 )
             ).first()
-        member = None if row is None else _Member(row.acked)
+        member = None if row is None else _member_of(row)
     else:
         both = (
             await session.execute(
-                select(
-                    SyncSpace.owner_key,
-                    SyncSpace.valid_until,
-                    SyncSpace.first_cursor,
-                    SyncSpace.last_cursor,
-                    SyncMember.key,
-                    SyncMember.acked,
-                )
+                select(*_SPACE_COLUMNS, SyncMember.key, *_MEMBER_COLUMNS)
                 .select_from(SyncSpace)
                 .outerjoin(
                     SyncMember,
@@ -260,8 +330,8 @@ async def _member_space(
                 .where(SyncSpace.id == call.space)
             )
         ).first()
-        space = None if both is None else _Space(*both[:4])
-        member = None if both is None or both.key is None else _Member(both.acked)
+        space = None if both is None else _space_of(both)
+        member = None if both is None or both.key is None else _member_of(both)
     if space is None:
         raise RefusedError(404, "not_found")
     if member is None:
@@ -342,23 +412,83 @@ def _json_object(body: bytes) -> dict[str, Any]:
     return value
 
 
-def _check_licence(state: GroupSync, call: Call) -> int:
+@dataclass(frozen=True, slots=True)
+class _Licence:
+    valid_until: int
+    digest: bytes
+
+
+def _check_licence(state: GroupSync, call: Call) -> _Licence:
     result = state.licences.verify(_json_object(call.body).get("licence"), call.now)
-    if result.valid_until is None:
+    if result.valid_until is None or result.digest is None:
         raise RefusedError(402, f"licence_{result.why}")
-    return result.valid_until
+    return _Licence(result.valid_until, result.digest)
+
+
+# ------------------------------------------------------------ licences and their spaces
+
+
+async def _lock_licences(session: AsyncSession, *digests: bytes | None) -> dict[bytes, int]:
+    """Lock these licences' rows in the order of their digests, and return how many spaces
+    each holds. A row that is not there is left out."""
+    wanted = sorted({digest for digest in digests if digest is not None})
+    if not wanted:
+        return {}
+    rows = await session.execute(
+        select(SyncLicence.digest, SyncLicence.spaces)
+        .where(SyncLicence.digest.in_(wanted))
+        .order_by(SyncLicence.digest)
+        .with_for_update()
+    )
+    return {row.digest: row.spaces for row in rows}
+
+
+async def _note_licence(session: AsyncSession, licence: _Licence) -> None:
+    """Make the licence's row if it has none. It is locked after, with any other."""
+    await session.execute(
+        insert_for(session)(SyncLicence)
+        .values(digest=licence.digest, spaces=0, valid_until=licence.valid_until)
+        .on_conflict_do_nothing(index_elements=[SyncLicence.digest])
+    )
+
+
+def _check_room(state: GroupSync, spaces: dict[bytes, int], licence: _Licence) -> None:
+    """Refuse when the licence already holds as many spaces as it may."""
+    held = spaces.get(licence.digest)
+    if held is None:
+        # Made just before and gone again: only the purge drops a row, and only a day after
+        # its licence ran out. Answered as a server error, so the phone asks again.
+        raise RuntimeError("the licence's row is gone")
+    if held >= state.spaces_per_licence:
+        raise RefusedError(409, "too_many_spaces")
+
+
+async def _count_space(session: AsyncSession, digest: bytes | None, change: int) -> None:
+    """With its row locked: one space more on the licence (``+1``) or one fewer (``-1``).
+    The digest covers the expiry, so one row's "valid until" never changes."""
+    if digest is not None:
+        await session.execute(
+            update(SyncLicence)
+            .where(SyncLicence.digest == digest)
+            .values(spaces=SyncLicence.spaces + change)
+        )
 
 
 # ------------------------------------------------------------ spaces and members
 
 
 async def create(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
-    """The owner makes the space with their licence; they are its first member."""
+    """The owner makes the space with their licence; they are its first member. The licence
+    must have room for one more space."""
     if await _space(session, call.space) is not None:
         raise RefusedError(409, "exists")
     await _refuse_replay(session, call)
-    valid_until = _check_licence(state, call)
+    licence = _check_licence(state, call)
     _limit(state.requests, call)
+    # Its row, locked: spaces made at once with one licence wait here for each other.
+    await _note_licence(session, licence)
+    spaces = await _lock_licences(session, licence.digest)
+    _check_room(state, spaces, licence)
     await _use_nonce(session, state, call)
     insert = insert_for(session)
     first = state.first_cursor()
@@ -367,9 +497,12 @@ async def create(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
         .values(
             id=call.space,
             owner_key=call.signer,
-            valid_until=valid_until,
+            valid_until=licence.valid_until,
             first_cursor=first,
             last_cursor=first,
+            licence=licence.digest,
+            stored_batches=0,
+            stored_bytes=0,
         )
         .on_conflict_do_nothing(index_elements=[SyncSpace.id])
         .returning(SyncSpace.id)
@@ -378,6 +511,7 @@ async def create(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
         # Someone made it between the check above and here.
         await session.rollback()
         raise RefusedError(409, "exists")
+    await _count_space(session, licence.digest, +1)
     await session.execute(
         insert(SyncMember).values(
             space_id=call.space, key=call.signer, added_at=call.now, acked=first
@@ -385,7 +519,7 @@ async def create(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
     )
     await session.commit()
     log.info("sync.space_created")
-    return Answer(201, {"space": call.space, "validUntil": valid_until})
+    return Answer(201, {"space": call.space, "validUntil": licence.valid_until})
 
 
 async def status(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
@@ -414,20 +548,35 @@ async def status(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
 
 
 async def renew(session: AsyncSession, state: GroupSync, call: Call) -> Answer:
-    """The owner sends a new licence. "Valid until" only ever moves forward."""
+    """The owner sends a new licence. "Valid until" only ever moves forward.
+
+    A licence that moves it forward takes the space over: the space then counts on that
+    licence, which must have room for it, and no longer on the one before. One that does
+    not move it changes nothing. (The digest covers the expiry, so a licence that moves it
+    forward is never the one the space already counts on.)
+    """
     await _owner_space(session, call)
     await _refuse_replay(session, call)
-    valid_until = _check_licence(state, call)
+    licence = _check_licence(state, call)
     _limit(state.requests, call)
     space = await _owner_space(session, call, lock=True)
+    extended = licence.valid_until > space.valid_until
+    if extended:
+        await _note_licence(session, licence)
+        spaces = await _lock_licences(session, space.licence, licence.digest)
+        _check_room(state, spaces, licence)
     await _use_nonce(session, state, call)
-    if valid_until > space.valid_until:
+    if extended:
         await session.execute(
-            update(SyncSpace).where(SyncSpace.id == call.space).values(valid_until=valid_until)
+            update(SyncSpace)
+            .where(SyncSpace.id == call.space)
+            .values(valid_until=licence.valid_until, licence=licence.digest)
         )
+        await _count_space(session, licence.digest, +1)
+        await _count_space(session, space.licence, -1)
     await session.commit()
-    log.info("sync.licence_renewed", extended=valid_until > space.valid_until)
-    return Answer(200, {"validUntil": max(valid_until, space.valid_until)})
+    log.info("sync.licence_renewed", extended=extended)
+    return Answer(200, {"validUntil": max(licence.valid_until, space.valid_until)})
 
 
 async def add_member(session: AsyncSession, state: GroupSync, call: Call, key: str) -> Answer:
@@ -500,7 +649,8 @@ async def remove(session: AsyncSession, store: BlobStore, state: GroupSync, call
     await _owner_space(session, call)
     await _refuse_replay(session, call)
     _limit(state.requests, call)
-    await _owner_space(session, call, lock=True)
+    space = await _owner_space(session, call, lock=True)
+    await _lock_licences(session, space.licence)
     await _use_nonce(session, state, call)
     keys = list(
         await session.scalars(select(SyncBatch.object_key).where(SyncBatch.space_id == call.space))
@@ -509,6 +659,8 @@ async def remove(session: AsyncSession, store: BlobStore, state: GroupSync, call
     await session.execute(delete(SyncBatch).where(SyncBatch.space_id == call.space))
     await session.execute(delete(SyncMember).where(SyncMember.space_id == call.space))
     await session.execute(delete(SyncSpace).where(SyncSpace.id == call.space))
+    # Its place on the licence is free again.
+    await _count_space(session, space.licence, -1)
     await session.commit()
     deleted, left = await _delete_objects(session, store, keys, seconds=DELETE_NOW_SECONDS)
     log.info("sync.space_deleted", batches=len(keys), objects_deleted=deleted, objects_left=left)
@@ -560,7 +712,12 @@ async def push(
     batch_id: str | None,
     to: str | None,
 ) -> Answer:
-    """Store one batch. The body is the padded file from the phone; it is never opened."""
+    """Store one batch. The body is the padded file from the phone; it is never opened.
+
+    A space that stores as many batches or bytes as it may takes no more (``storage_full``)
+    until retention deletes some; pulls go on. The same batch sent again still gets its
+    cursor, since it adds nothing.
+    """
     space, _ = await _member_space(session, call)
     # Before the limits and before the headers the signature does not cover are looked at.
     await _refuse_replay(session, call)
@@ -581,6 +738,9 @@ async def push(
         answer = await _same_batch(session, state, call, existing, digest)
         log.info("sync.pushed", size_bytes=len(call.body), duplicate=True)
         return answer
+    # Checked again under the lock; this saves storing an object that would be refused.
+    if not state.has_room(space, len(call.body)):
+        raise RefusedError(409, "storage_full")
 
     # Note the object, then write it, with no transaction held open meanwhile.
     object_key = f"sync/{secrets.token_hex(16)}"
@@ -620,6 +780,8 @@ async def _record_push(
     existing = await _batch_by_id(session, call.space, batch_id)
     if existing is not None:
         return await _same_batch(session, state, call, existing, digest)
+    if not state.has_room(space, len(call.body)):
+        raise RefusedError(409, "storage_full")
     await _use_nonce(session, state, call)
     cleared = await session.execute(
         delete(SyncPendingBlob)
@@ -632,7 +794,13 @@ async def _record_push(
         raise RuntimeError("the object's note is gone")
     cursor = space.last_cursor + 1
     await session.execute(
-        update(SyncSpace).where(SyncSpace.id == call.space).values(last_cursor=cursor)
+        update(SyncSpace)
+        .where(SyncSpace.id == call.space)
+        .values(
+            last_cursor=cursor,
+            stored_batches=SyncSpace.stored_batches + 1,
+            stored_bytes=SyncSpace.stored_bytes + len(call.body),
+        )
     )
     await session.execute(
         insert_for(session)(SyncBatch).values(
@@ -686,11 +854,38 @@ async def pull(
     session: AsyncSession, store: BlobStore, state: GroupSync, call: Call, since_text: str | None
 ) -> Answer:
     """Everything for the signer after ``since``. Asking from ``since`` also says the member
-    holds everything up to it, which retention counts on."""
+    holds everything up to it, which retention counts on, and that they are still here.
+
+    ``missed`` is true when retention dropped a batch for them that they had not pulled
+    (they were absent for too long): ``since`` is below the highest such cursor. Nothing is
+    cleared to decide it, so a lost answer or a second phone is told as well; once the
+    phone asks from past it, it is no longer said.
+
+    A pull holds one of a few places, per member key and on the instance, while it reads
+    batches and makes its answer. With none left it is refused (``busy``).
+    """
     space, member = await _member_space(session, call)
     await _refuse_replay(session, call)
     since = parse_since(since_text)
     _limit(state.requests, call)
+    place = f"{call.space}/{call.signer}"
+    if not state.pulls.enter(place):
+        raise RefusedError(503, "busy")
+    try:
+        return await _pull(session, store, state, call, space, member, since)
+    finally:
+        state.pulls.leave(place)
+
+
+async def _pull(
+    session: AsyncSession,
+    store: BlobStore,
+    state: GroupSync,
+    call: Call,
+    space: _Space,
+    member: _Member,
+    since: int,
+) -> Answer:
     await _use_nonce(session, state, call)
     if since and not space.gave_out(since):
         # Not a cursor of this space as it is now: the owner deleted the space and made it
@@ -699,15 +894,16 @@ async def pull(
         # the same answer however often it asks: a lost answer, a failed pull or a second
         # phone of the same member changes nothing.
         since = 0
-    if since > member.acked:
+    # Only the day is kept, and written at most once a day.
+    today = call.now - call.now % DAY_MS
+    if since > member.acked or member.pulled_on < today:
         await session.execute(
             update(SyncMember)
-            .where(
-                SyncMember.space_id == call.space,
-                SyncMember.key == call.signer,
-                SyncMember.acked < since,
+            .where(SyncMember.space_id == call.space, SyncMember.key == call.signer)
+            .values(
+                acked=case((SyncMember.acked < since, since), else_=SyncMember.acked),
+                pulled_on=case((SyncMember.pulled_on < today, today), else_=SyncMember.pulled_on),
             )
-            .values(acked=since)
         )
     # Up to the cursor read with the space: a batch pushed after that is not skipped by the
     # jump to ``next`` below, it comes with the next pull.
@@ -765,7 +961,8 @@ async def pull(
             }
         )
     more = gap or (bool(rows) and reached < rows[-1].cursor)
-    log.info("sync.pulled", batches=len(out), more=more)
+    missed = since < member.missed_upto
+    log.info("sync.pulled", batches=len(out), more=more, missed=missed)
     return Answer(
         200,
         {
@@ -774,6 +971,7 @@ async def pull(
             "next": reached if more else max(since, space.last_cursor),
             "more": more,
             "readOnly": space.valid_until <= call.now,
+            "missed": missed,
         },
     )
 
@@ -837,6 +1035,26 @@ class SyncPurge:
     batches: int = 0
     nonces: int = 0
     orphans: int = 0
+    # Batches dropped before a member they were for had pulled them (that member was absent).
+    missed: int = 0
+    licences: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _Rules:
+    min_keep_ms: int
+    absent_ms: int | None
+    max_space_batches: int | None
+    max_space_bytes: int | None
+
+    def crowded(self, stored_batches: int, stored_bytes: int) -> bool:
+        """Whether a space stores more than half of what it may: then the batches everyone
+        has pulled go without waiting for their minimum."""
+        over_batches = self.max_space_batches is not None and (
+            2 * stored_batches > self.max_space_batches
+        )
+        over_bytes = self.max_space_bytes is not None and 2 * stored_bytes > self.max_space_bytes
+        return over_batches or over_bytes
 
 
 async def purge_nonces(session: AsyncSession, now_ms: int) -> int:
@@ -848,22 +1066,44 @@ async def purge_nonces(session: AsyncSession, now_ms: int) -> int:
     return cast(CursorResult[Any], gone).rowcount
 
 
-async def purge(session: AsyncSession, *, now_ms: int, min_keep_ms: int) -> SyncPurge:
-    """The daily job (``ngome-purge``): old nonces, batches every reader has pulled past and
-    that are old enough, and objects left by pushes that died.
+async def purge(
+    session: AsyncSession,
+    *,
+    now_ms: int,
+    min_keep_ms: int,
+    absent_ms: int | None = None,
+    max_space_batches: int | None = None,
+    max_space_bytes: int | None = None,
+) -> SyncPurge:
+    """The daily job (``ngome-purge``): old nonces; batches every reader has pulled past, or
+    is absent from (no pull for ``absent_ms``), once they are ``min_keep_ms`` old, or at once
+    in a space that stores more than half of either cap; objects left by pushes that died;
+    and the rows of licences that ran out and hold no space. Left out, ``absent_ms`` makes
+    nobody absent and the caps make no space crowded.
 
     Rows go here and their objects are queued in the same transaction; the purge's sweep of
     the deletion queue, which runs next, removes the objects.
     """
     nonces = await purge_nonces(session, now_ms)
+    rules = _Rules(min_keep_ms, absent_ms, max_space_batches, max_space_bytes)
 
     cutoff = now_ms - min_keep_ms
-    spaces = list(
+    spaces = set(
         await session.scalars(select(SyncBatch.space_id).where(SyncBatch.at <= cutoff).distinct())
     )
-    batches = 0
-    for space_id in spaces:
-        batches += await _purge_space(session, space_id, now_ms, min_keep_ms)
+    crowded = []
+    if max_space_batches is not None:
+        crowded.append(2 * SyncSpace.stored_batches > max_space_batches)
+    if max_space_bytes is not None:
+        crowded.append(2 * SyncSpace.stored_bytes > max_space_bytes)
+    if crowded:
+        spaces.update(await session.scalars(select(SyncSpace.id).where(or_(*crowded))))
+    await session.commit()
+    batches = missed = 0
+    for space_id in sorted(spaces):
+        gone, unread = await _purge_space(session, space_id, now_ms, rules)
+        batches += gone
+        missed += unread
 
     # A push notes its object before writing it and clears the note with the batch's row.
     # Claiming a note here is what lets a very slow push find it gone and give up.
@@ -878,19 +1118,90 @@ async def purge(session: AsyncSession, *, now_ms: int, min_keep_ms: int) -> Sync
     await _queue_objects(session, orphans)
     await session.commit()
 
-    return SyncPurge(batches=batches, nonces=nonces, orphans=len(orphans))
-
-
-async def _purge_space(session: AsyncSession, space_id: str, now_ms: int, min_keep_ms: int) -> int:
-    if await _space(session, space_id, lock=True) is None:
-        await session.rollback()
-        return 0
-    acked = {
-        row.key: row.acked
-        for row in await session.execute(
-            select(SyncMember.key, SyncMember.acked).where(SyncMember.space_id == space_id)
+    # A licence that has run out can make and renew no space, so a row no space holds is
+    # of no more use. Nothing else is kept of it.
+    licences = await session.execute(
+        delete(SyncLicence).where(
+            SyncLicence.spaces <= 0,
+            SyncLicence.valid_until < now_ms - LICENCE_ROW_MARGIN_MS,
+            ~select(SyncSpace.id).where(SyncSpace.licence == SyncLicence.digest).exists(),
         )
-    }
+    )
+    await session.commit()
+
+    return SyncPurge(
+        batches=batches,
+        nonces=nonces,
+        orphans=len(orphans),
+        missed=missed,
+        licences=cast(CursorResult[Any], licences).rowcount,
+    )
+
+
+async def _members(session: AsyncSession, space_id: str) -> dict[str, tuple[int, int]]:
+    """Each member's key: the cursor they have pulled past, and when they were last seen
+    (the day of their last pull, or when they were added if later)."""
+    rows = await session.execute(
+        select(SyncMember.key, SyncMember.acked, SyncMember.pulled_on, SyncMember.added_at).where(
+            SyncMember.space_id == space_id
+        )
+    )
+    return {row.key: (row.acked, max(row.pulled_on, row.added_at)) for row in rows}
+
+
+async def note_missed(
+    session: AsyncSession, space_id: str, gone: Sequence[BatchRow], acked: dict[str, int]
+) -> int:
+    """With the space locked: mark each member who had not pulled one of ``gone`` as having
+    missed it, so their next pull says so. Returns how many of ``gone`` someone missed."""
+    upto: dict[str, int] = {}
+    unread = 0
+    for batch in gone:
+        who = missed_by(batch, acked)
+        unread += bool(who)
+        for key in who:
+            upto[key] = max(upto.get(key, 0), batch.cursor)
+    for key, cursor in upto.items():
+        await session.execute(
+            update(SyncMember)
+            .where(
+                SyncMember.space_id == space_id,
+                SyncMember.key == key,
+                SyncMember.missed_upto < cursor,
+            )
+            .values(missed_upto=cursor)
+        )
+    return unread
+
+
+async def uncount(session: AsyncSession, space_id: str, batches: int, size: int) -> None:
+    """With the space locked: take deleted batches off what it stores."""
+    if batches:
+        await session.execute(
+            update(SyncSpace)
+            .where(SyncSpace.id == space_id)
+            .values(
+                stored_batches=SyncSpace.stored_batches - batches,
+                stored_bytes=SyncSpace.stored_bytes - size,
+            )
+        )
+
+
+async def _purge_space(
+    session: AsyncSession, space_id: str, now_ms: int, rules: _Rules
+) -> tuple[int, int]:
+    space = await _space(session, space_id, lock=True)
+    if space is None:
+        await session.rollback()
+        return 0, 0
+    keep_ms = 0 if rules.crowded(space.stored_batches, space.stored_bytes) else rules.min_keep_ms
+    members = await _members(session, space_id)
+    acked = {key: pulled_past for key, (pulled_past, _) in members.items()}
+    absent = (
+        set()
+        if rules.absent_ms is None
+        else {key for key, (_, seen) in members.items() if seen <= now_ms - rules.absent_ms}
+    )
     rows = (
         await session.execute(
             select(
@@ -900,25 +1211,29 @@ async def _purge_space(session: AsyncSession, space_id: str, now_ms: int, min_ke
                 SyncBatch.recipient,
                 SyncBatch.at,
                 SyncBatch.object_key,
+                SyncBatch.size,
             )
-            .where(SyncBatch.space_id == space_id, SyncBatch.at <= now_ms - min_keep_ms)
+            .where(SyncBatch.space_id == space_id, SyncBatch.at <= now_ms - keep_ms)
             .order_by(SyncBatch.cursor)
         )
     ).all()
-    object_keys = {row.cursor: row.object_key for row in rows}
+    stored = {row.cursor: (row.object_key, row.size) for row in rows}
     gone = expired_batches(
         (BatchRow(r.cursor, r.batch_id, r.author, r.recipient, r.at) for r in rows),
         acked,
         now_ms,
-        min_keep_ms,
+        keep_ms,
+        absent,
     )
     for start in range(0, len(gone), _PURGE_CHUNK):
         chunk = gone[start : start + _PURGE_CHUNK]
-        await _queue_objects(session, [object_keys[b.cursor] for b in chunk])
+        await _queue_objects(session, [stored[b.cursor][0] for b in chunk])
         await session.execute(
             delete(SyncBatch).where(
                 SyncBatch.space_id == space_id, SyncBatch.cursor.in_([b.cursor for b in chunk])
             )
         )
+    await uncount(session, space_id, len(gone), sum(stored[b.cursor][1] for b in gone))
+    unread = await note_missed(session, space_id, gone, acked)
     await session.commit()
-    return len(gone)
+    return len(gone), unread

@@ -3,8 +3,10 @@
 Run daily from cron, a systemd timer or a Kubernetes CronJob with ``ngome-purge`` (see the
 README). The same run retries backup objects still queued for deletion, deletes counting
 digests and keys whose day or month has closed, old crash reports and groups, and expired
-admin sessions (ADR 0024). For group sync (decision 0035) it deletes old nonces, batches
-every member has pulled past once they are old enough, and objects left by pushes that died.
+admin sessions (ADR 0024). For group sync (decisions 0035 and 0038) it deletes old nonces,
+batches every member has pulled past once they are old enough (at once in a space that
+stores more than half of what it may), batches kept for members absent too long, objects
+left by pushes that died, and the rows of licences that ran out and hold no space.
 
 ``ngome-purge lost-batches`` is not part of the daily run: it counts the synced batches whose
 object the blob store no longer has, and with ``--drop`` deletes their rows (see
@@ -53,6 +55,8 @@ class PurgeResult:
     sync_batches: int = 0
     sync_nonces: int = 0
     sync_orphans: int = 0
+    sync_missed: int = 0
+    sync_licences: int = 0
 
 
 async def purge_expired(
@@ -73,7 +77,10 @@ async def purge_expired(
     sync = await group_sync.purge(
         session,
         now_ms=int(now.timestamp() * 1000),
-        min_keep_ms=int(timedelta(days=settings.retention_sync_batch_days).total_seconds() * 1000),
+        min_keep_ms=_ms(timedelta(days=settings.retention_sync_batch_days)),
+        absent_ms=_ms(timedelta(days=settings.retention_sync_absent_member_days)),
+        max_space_batches=settings.group_sync_max_space_batches,
+        max_space_bytes=settings.group_sync_max_space_bytes,
     )
     result = PurgeResult(
         otp_challenges=cast(CursorResult[Any], otp).rowcount,
@@ -87,9 +94,15 @@ async def purge_expired(
         sync_batches=sync.batches,
         sync_nonces=sync.nonces,
         sync_orphans=sync.orphans,
+        sync_missed=sync.missed,
+        sync_licences=sync.licences,
     )
     log.info("retention.purged", **dataclasses.asdict(result))
     return result
+
+
+def _ms(period: timedelta) -> int:
+    return int(period.total_seconds() * 1000)
 
 
 async def sweep_all_deletions(
