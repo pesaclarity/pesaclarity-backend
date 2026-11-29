@@ -120,7 +120,7 @@ def test_cli_entry_point_purges(settings: Settings, monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("NGOME_LOG_JSON", "false")
     get_settings.cache_clear()
     try:
-        retention.main()
+        retention.main([])
     finally:
         get_settings.cache_clear()
 

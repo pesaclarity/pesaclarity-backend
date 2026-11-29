@@ -22,6 +22,8 @@ class AuthEventKind(enum.StrEnum):
     SIGN_OUT = "sign_out"
     DEVICE_REVOKED = "device_revoked"
     REFRESH_REUSE = "refresh_reuse"
+    # A refresh answered again for a phone that never got the answer (``service.refresh_tokens``).
+    REFRESH_REPEATED = "refresh_repeated"
 
 
 def _values(kind: type[enum.StrEnum]) -> list[str]:
@@ -68,6 +70,10 @@ class RefreshToken(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
     used_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
+    # Once used: the token this one was rotated to, and how many times that answer was given
+    # again to a phone that asked twice (``service.refresh_tokens``).
+    successor_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, default=None)
+    repeats: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class OtpChallenge(Base):

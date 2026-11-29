@@ -2,7 +2,7 @@
 
 import uuid
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import delete, func, select
@@ -178,12 +178,20 @@ async def _sign_in(
 
 
 def _issue_tokens(
-    session: AsyncSession, settings: Settings, account_id: uuid.UUID, device_id: uuid.UUID
+    session: AsyncSession,
+    settings: Settings,
+    account_id: uuid.UUID,
+    device_id: uuid.UUID,
+    *,
+    refresh: str | None = None,
+    token_id: uuid.UUID | None = None,
 ) -> IssuedTokens:
+    """Issue an access token and a refresh token: ``refresh`` when given, else a new one."""
     now = utcnow()
-    refresh = new_refresh_token()
+    refresh = refresh or new_refresh_token()
     session.add(
         RefreshToken(
+            id=token_id or uuid.uuid4(),
             device_id=device_id,
             token_hash=hash_refresh_token(refresh),
             created_at=now,
@@ -199,14 +207,37 @@ def _issue_tokens(
     )
 
 
-async def refresh_tokens(session: AsyncSession, settings: Settings, token: str) -> IssuedTokens:
-    """Rotate a refresh token. A reused token means theft, so the whole device is revoked."""
+async def refresh_tokens(
+    session: AsyncSession, settings: Settings, token: str, next_token: str | None = None
+) -> IssuedTokens:
+    """Rotate a refresh token. A reused token means theft, so the whole device is revoked.
+
+    ``next_token`` is the refresh token the app chose to rotate to, saved on the phone before
+    it asked. An app that never got our answer (no signal, a slow start here, the app closed
+    for an update) asks again with the same two tokens; without that the phone is left
+    holding a used token and its next refresh signs it out.
+
+    The same answer is given again, and recorded as ``refresh_repeated``, only while all of
+    this holds:
+
+    - ``next_token`` is the very token ``token`` was rotated to, on the same device;
+    - it has not been used and has not expired;
+    - ``token`` was rotated less than ``refresh_repeat_window_hours`` ago;
+    - the answer was repeated fewer than ``refresh_repeat_limit`` times.
+
+    A repeat gives an access token and no new refresh token. Nothing here tells the phone
+    asking again from someone who copied both tokens off it, and receiving our answer does
+    not use ``next_token``: the phone uses it at its next ordinary renewal, and makes none
+    sooner, since that would make a slow copy of its renewal a reuse. Until then a copy is
+    answered too, within the limits above and each time recorded, so it gets at most
+    ``refresh_repeat_limit`` access tokens; sent before the phone renews, it is an ordinary
+    rotation, and the phone's renewal is then answered as a repeat. A repeat never gives a
+    refresh token the phone does not hold. Once the phone has used ``next_token``, the copy
+    is a reuse like any other: every other second use of a token revokes the device and is
+    recorded as ``refresh_reuse``.
+    """
     now = utcnow()
-    stored = await session.scalar(
-        select(RefreshToken)
-        .where(RefreshToken.token_hash == hash_refresh_token(token))
-        .with_for_update()
-    )
+    stored = await _token(session, token, lock=True)
     if stored is None:
         raise InvalidRefreshTokenError
     device = await session.get(Device, stored.device_id)
@@ -214,6 +245,25 @@ async def refresh_tokens(session: AsyncSession, settings: Settings, token: str) 
         raise InvalidRefreshTokenError
 
     if stored.used_at is not None:
+        if next_token is not None and await _is_repeat(session, settings, stored, next_token, now):
+            stored.repeats += 1
+            device.last_seen_at = now
+            session.add(
+                AuthEvent(
+                    account_id=device.account_id,
+                    device_id=device.id,
+                    kind=AuthEventKind.REFRESH_REPEATED,
+                )
+            )
+            await session.commit()
+            log.info("auth.refresh_repeated", device_id=str(device.id), repeats=stored.repeats)
+            return IssuedTokens(
+                access_token=create_access_token(settings, device.account_id, device.id, now=now),
+                refresh_token=next_token,
+                expires_in=settings.access_token_ttl_seconds,
+                account_id=device.account_id,
+                device_id=device.id,
+            )
         device.revoked_at = now
         session.add(
             AuthEvent(
@@ -226,11 +276,53 @@ async def refresh_tokens(session: AsyncSession, settings: Settings, token: str) 
     if stored.expires_at <= now:
         raise InvalidRefreshTokenError
 
+    if next_token is not None and await _token(session, next_token) is not None:
+        # Already a token here, this one included: issue one of ours instead.
+        next_token = None
     stored.used_at = now
+    stored.successor_id = uuid.uuid4()
     device.last_seen_at = now
-    tokens = _issue_tokens(session, settings, device.account_id, device.id)
+    tokens = _issue_tokens(
+        session,
+        settings,
+        device.account_id,
+        device.id,
+        refresh=next_token,
+        token_id=stored.successor_id,
+    )
     await session.commit()
     return tokens
+
+
+async def _token(session: AsyncSession, token: str, *, lock: bool = False) -> RefreshToken | None:
+    query = select(RefreshToken).where(RefreshToken.token_hash == hash_refresh_token(token))
+    return await session.scalar(query.with_for_update() if lock else query)
+
+
+async def _is_repeat(
+    session: AsyncSession,
+    settings: Settings,
+    used: RefreshToken,
+    next_token: str,
+    now: datetime,
+) -> bool:
+    """Whether a second use of ``used`` is the phone asking again for an answer it lost."""
+    if (
+        used.successor_id is None
+        or used.used_at is None
+        or used.repeats >= settings.refresh_repeat_limit
+        or now - used.used_at >= timedelta(hours=settings.refresh_repeat_window_hours)
+    ):
+        return False
+    # Locked, so a rotation of the successor that is under way is seen: used means reuse.
+    successor = await _token(session, next_token, lock=True)
+    return (
+        successor is not None
+        and successor.id == used.successor_id
+        and successor.device_id == used.device_id
+        and successor.used_at is None
+        and successor.expires_at > now
+    )
 
 
 async def list_devices(session: AsyncSession, account_id: uuid.UUID) -> list[Device]:

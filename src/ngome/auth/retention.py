@@ -3,9 +3,15 @@
 Run daily from cron, a systemd timer or a Kubernetes CronJob with ``ngome-purge`` (see the
 README). The same run retries backup objects still queued for deletion, deletes counting
 digests and keys whose day or month has closed, old crash reports and groups, and expired
-admin sessions (ADR 0024).
+admin sessions (ADR 0024). For group sync (decision 0035) it deletes old nonces, batches
+every member has pulled past once they are old enough, and objects left by pushes that died.
+
+``ngome-purge lost-batches`` is not part of the daily run: it counts the synced batches whose
+object the blob store no longer has, and with ``--drop`` deletes their rows (see
+``ngome.groupsync.repair`` and docs/deploying.md).
 """
 
+import argparse
 import asyncio
 import dataclasses
 import sys
@@ -24,6 +30,8 @@ from ngome.core.security import utcnow
 from ngome.counting.retention import purge_counting
 from ngome.crashes.service import purge_crashes
 from ngome.db.session import create_engine, create_sessionmaker
+from ngome.groupsync import repair as sync_repair
+from ngome.groupsync import service as group_sync
 from ngome.vault.service import SWEEP_BATCH, sweep_deletions
 from ngome.vault.storage import BlobStore, build_blob_store
 
@@ -42,6 +50,9 @@ class PurgeResult:
     crash_reports: int = 0
     crash_groups: int = 0
     admin_rows: int = 0
+    sync_batches: int = 0
+    sync_nonces: int = 0
+    sync_orphans: int = 0
 
 
 async def purge_expired(
@@ -58,6 +69,12 @@ async def purge_expired(
     counting = await purge_counting(session, settings, now=now)
     crash_reports, crash_groups = await purge_crashes(session, settings, today=now.date())
     admin_rows = await purge_admin(session, settings, now=now)
+    # Rows go now; their objects join the deletion queue that run() sweeps next.
+    sync = await group_sync.purge(
+        session,
+        now_ms=int(now.timestamp() * 1000),
+        min_keep_ms=int(timedelta(days=settings.retention_sync_batch_days).total_seconds() * 1000),
+    )
     result = PurgeResult(
         otp_challenges=cast(CursorResult[Any], otp).rowcount,
         auth_events=cast(CursorResult[Any], events).rowcount,
@@ -67,6 +84,9 @@ async def purge_expired(
         crash_reports=crash_reports,
         crash_groups=crash_groups,
         admin_rows=admin_rows,
+        sync_batches=sync.batches,
+        sync_nonces=sync.nonces,
+        sync_orphans=sync.orphans,
     )
     log.info("retention.purged", **dataclasses.asdict(result))
     return result
@@ -104,11 +124,55 @@ async def run(settings: Settings) -> PurgeResult:
         await engine.dispose()
 
 
-def main() -> None:
+async def run_lost_batches(
+    settings: Settings, *, drop: bool, even_if_most: bool
+) -> sync_repair.LostBatches:
+    engine = create_engine(settings.database_url)
+    sessionmaker = create_sessionmaker(engine)
+    store = build_blob_store(settings, sessionmaker)
+    try:
+        async with sessionmaker() as session:
+            return await sync_repair.lost_batches(
+                session, store, drop=drop, even_if_most=even_if_most
+            )
+    finally:
+        await store.aclose()
+        await engine.dispose()
+
+
+def main(argv: list[str] | None = None) -> None:
     """Entry point for ``ngome-purge``. Exits non-zero if the purge fails or a queued backup
-    object could not be deleted (it stays queued for the next run)."""
+    object could not be deleted (it stays queued for the next run).
+
+    ``ngome-purge lost-batches`` instead counts the synced batches whose object is gone, and
+    with ``--drop`` deletes their rows. It exits with 2, having deleted nothing, when more
+    than half are missing: that is what reading the wrong blob store looks like.
+    """
+    parser = argparse.ArgumentParser(prog="ngome-purge", description="The daily retention purge.")
+    commands = parser.add_subparsers(dest="command")
+    lost = commands.add_parser(
+        "lost-batches", help="count synced batches whose object is gone; --drop deletes their rows"
+    )
+    lost.add_argument("--drop", action="store_true", help="delete the rows of the lost batches")
+    lost.add_argument(
+        "--even-if-most",
+        action="store_true",
+        help="drop even when more than half are missing (only once the store is known right)",
+    )
+    args = parser.parse_args(argv)
+
     settings = get_settings()
     configure_logging(settings.log_level, json=settings.log_json)
+    if args.command == "lost-batches":
+        try:
+            asyncio.run(run_lost_batches(settings, drop=args.drop, even_if_most=args.even_if_most))
+        except sync_repair.WrongStoreError:
+            sys.stderr.write(
+                "More than half the batches have no object. Check NGOME_VAULT_BLOB_STORE and "
+                "its settings before anything else: nothing was deleted.\n"
+            )
+            sys.exit(2)
+        return
     result = asyncio.run(run(settings))
     if result.blobs_failed:
         sys.exit(1)
