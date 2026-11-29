@@ -227,12 +227,14 @@ async def refresh_tokens(
 
     A repeat gives an access token and no new refresh token. Nothing here tells the phone
     asking again from someone who copied both tokens off it, and receiving our answer does
-    not use ``next_token``. So until the phone uses it (the app does, in a second rotation
-    30 seconds after each renewal), a copy is answered too, within the limits above and each
-    time recorded; sent before the phone renews, it is an ordinary rotation, and the phone's
-    renewal is then answered as a repeat. It never gets a refresh token the phone does not
-    hold. Once the phone has used ``next_token``, the copy is a reuse like any other: every
-    other second use of a token revokes the device and is recorded as ``refresh_reuse``.
+    not use ``next_token``: the phone uses it at its next ordinary renewal, and makes none
+    sooner, since that would make a slow copy of its renewal a reuse. Until then a copy is
+    answered too, within the limits above and each time recorded, so it gets at most
+    ``refresh_repeat_limit`` access tokens; sent before the phone renews, it is an ordinary
+    rotation, and the phone's renewal is then answered as a repeat. A repeat never gives a
+    refresh token the phone does not hold. Once the phone has used ``next_token``, the copy
+    is a reuse like any other: every other second use of a token revokes the device and is
+    recorded as ``refresh_reuse``.
     """
     now = utcnow()
     stored = await _token(session, token, lock=True)

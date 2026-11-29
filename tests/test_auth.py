@@ -208,8 +208,8 @@ async def test_a_copied_pair_is_reuse_once_the_phone_has_renewed(
     """Someone copies the phone's storage, the current and the next token, then the phone renews.
 
     Getting our answer does not use the next token, so the server cannot tell the copy from
-    the phone asking again until the phone uses it. The app does, in a second rotation shortly
-    after each renewal: this is the phone's renewal as the app makes it.
+    the phone asking again until the phone uses it. The app does at its next ordinary
+    renewal: this is that renewal.
     """
     signed_in = await sign_in(client, mail)
     assert (await _refresh(client, signed_in["refresh_token"], NEXT)).status_code == 200
