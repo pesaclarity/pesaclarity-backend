@@ -217,17 +217,22 @@ async def refresh_tokens(
     for an update) asks again with the same two tokens; without that the phone is left
     holding a used token and its next refresh signs it out.
 
-    The repeat is answered only while all of this holds, so a stolen older token is as
-    useless as before:
+    The same answer is given again, and recorded as ``refresh_repeated``, only while all of
+    this holds:
 
     - ``next_token`` is the very token ``token`` was rotated to, on the same device;
-    - it has not been used (once the phone moves on, the pair is dead) and has not expired;
+    - it has not been used and has not expired;
     - ``token`` was rotated less than ``refresh_repeat_window_hours`` ago;
     - the answer was repeated fewer than ``refresh_repeat_limit`` times.
 
-    A repeat issues no new refresh token: its caller already holds the newest one, and gets
-    nothing that token would not give it. Every other second use of a token revokes the
-    device, as before.
+    A repeat gives an access token and no new refresh token. Nothing here tells the phone
+    asking again from someone who copied both tokens off it, and receiving our answer does
+    not use ``next_token``. So until the phone uses it (the app does, in a second rotation
+    30 seconds after each renewal), a copy is answered too, within the limits above and each
+    time recorded; sent before the phone renews, it is an ordinary rotation, and the phone's
+    renewal is then answered as a repeat. It never gets a refresh token the phone does not
+    hold. Once the phone has used ``next_token``, the copy is a reuse like any other: every
+    other second use of a token revokes the device and is recorded as ``refresh_reuse``.
     """
     now = utcnow()
     stored = await _token(session, token, lock=True)

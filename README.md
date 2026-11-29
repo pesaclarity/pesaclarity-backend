@@ -65,14 +65,20 @@ To run everything in containers instead: `docker compose up --build`.
 
 Access tokens last 10 minutes; refresh tokens rotate on every use and expire after 30 days. The vault keeps the newest 10 backups per account, up to 256 MiB in total.
 
-A refresh whose answer is lost would leave the phone holding a used token, and its next refresh would sign it out: the app was closed for an update, the phone lost signal, or a starting instance answered after the app stopped waiting. So the app makes the next refresh token itself (`next_refresh_token`: 43 to 128 URL-safe characters, 32 random bytes, saved on the phone before it asks) and the server rotates to that one. Sent again with the same two tokens, the refresh gets the same answer, only while all of this holds:
+A refresh whose answer is lost would leave the phone holding a used token, and its next refresh would sign it out: the app was closed for an update, the phone lost signal, or a starting instance answered after the app stopped waiting. So the app makes the next refresh token itself and saves it on the phone before it asks (`next_refresh_token`: 32 bytes as 43 URL-safe characters, exactly the shape of ours; only the shape is checked here, so making the bytes random is the app's job), and the server rotates to that one. Sent again with the same two tokens, the refresh gets the same answer, recorded as `refresh_repeated` (`auth.refresh_repeated` in the logs), only while all of this holds:
 
 - the second token is the one the first was rotated to, on the same device;
-- it has not been used (once the phone has moved on, the pair is dead) and has not expired;
+- it has not been used and has not expired;
 - the first was rotated less than `NGOME_REFRESH_REPEAT_WINDOW_HOURS` ago (168, a week: time for the phone to be opened again after an update);
-- the answer was repeated at most `NGOME_REFRESH_REPEAT_LIMIT` times (5; 0 turns repeats off).
+- the answer was repeated at most `NGOME_REFRESH_REPEAT_LIMIT` times (3, enough for three lost answers in a row, since the app waits 15 minutes after a failed renewal; 0 turns repeats off).
 
-A repeat issues no new refresh token. Only whoever holds both tokens can ask, and the second one alone already works as the device's session, so a repeat adds no more than five 10-minute access tokens for that holder, within the week. Any other second use of a token, such as a stolen older one with or without a guess at the next, still signs the device out and is recorded as `refresh_reuse` (`auth.refresh_reuse` in the logs; a repeat logs `auth.refresh_repeated`). Apps that send no `next_refresh_token` get a token made here, as before, and cannot ask again.
+A repeat gives a 10-minute access token and no new refresh token. The server cannot tell the phone asking again from someone who copied both tokens off the phone. Getting our answer does not use the second token, so the app uses it in a second rotation 30 seconds after each renewal (at its next renewal instead, if it was closed first). What such a copy can do:
+
+- sent before the phone renews, rotate as the phone would, which gives one access token, and the phone's own renewal is then answered as a repeat instead of signing it out;
+- sent after the phone renewed and before it used the second token, be answered as a repeat. For a copy made before a renewal that gap is the 30 seconds; for one made inside the gap, it lasts until the phone's next renewal;
+- renew with the second token itself, as with any stolen refresh token, until the phone next uses that token, which then signs the device out and records `refresh_reuse`.
+
+So a copy gets at most three 10-minute access tokens that leave the phone signed in (the rotation and the repeats together, each repeat recorded), and the phone is never told. Anything beyond that ends with the device signed out and `refresh_reuse` recorded. What it cannot do: get a refresh token the phone does not hold, or anything once the phone has used the second token. The pair is then a reuse like any other second use of a token (a stolen older one, with or without a guess at the next), which signs the device out and records `refresh_reuse` (`auth.refresh_reuse`). Apps that send no `next_refresh_token` get a token made here, as before, and cannot ask again.
 
 Google sign-in is off by default. To turn it on, set `NGOME_GOOGLE_SIGN_IN_ENABLED=true` and list the accepted OAuth client ids in `NGOME_GOOGLE_CLIENT_IDS`. ID tokens are checked against Google's published signing keys (cached, and refetched when Google rotates them), plus audience, issuer and expiry. Only the token's subject is kept, as a keyed hash.
 
