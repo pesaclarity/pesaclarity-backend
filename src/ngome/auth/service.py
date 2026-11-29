@@ -241,6 +241,13 @@ async def refresh_tokens(
         if next_token is not None and await _is_repeat(session, settings, stored, next_token, now):
             stored.repeats += 1
             device.last_seen_at = now
+            session.add(
+                AuthEvent(
+                    account_id=device.account_id,
+                    device_id=device.id,
+                    kind=AuthEventKind.REFRESH_REPEATED,
+                )
+            )
             await session.commit()
             log.info("auth.refresh_repeated", device_id=str(device.id), repeats=stored.repeats)
             return IssuedTokens(

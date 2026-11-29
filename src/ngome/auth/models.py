@@ -22,6 +22,8 @@ class AuthEventKind(enum.StrEnum):
     SIGN_OUT = "sign_out"
     DEVICE_REVOKED = "device_revoked"
     REFRESH_REUSE = "refresh_reuse"
+    # A refresh answered again for a phone that never got the answer (``service.refresh_tokens``).
+    REFRESH_REPEATED = "refresh_repeated"
 
 
 def _values(kind: type[enum.StrEnum]) -> list[str]:
