@@ -52,7 +52,10 @@ def new_refresh_token() -> str:
 
 
 def hash_refresh_token(token: str) -> str:
-    # Refresh tokens carry 256 bits of entropy, so a plain digest is enough.
+    # A plain digest is enough only for a token too random to guess or brute-force from its
+    # hash. Ours carry 256 bits (``new_refresh_token``). A next token the app names
+    # (``RefreshRequest.next_refresh_token``) is made on the phone: the request is checked
+    # for the shape of 32 bytes, but their entropy is the app's responsibility.
     return hashlib.sha256(token.encode()).hexdigest()
 
 
