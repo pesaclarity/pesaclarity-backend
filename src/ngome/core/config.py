@@ -55,7 +55,7 @@ class Settings(BaseSettings):
         description="How many times a refresh whose answer never reached the phone is "
         "answered again, when the phone names the token it was rotated to. 3 covers three "
         "lost answers in a row; the app waits 15 minutes after a failed renewal before it "
-        "tries again (once more at a cold start). Each repeat is an access token for whoever "
+        "tries again by itself, across restarts too. Each repeat is an access token for whoever "
         "holds the two tokens, so keep it low. 0 turns it off: every second use of a refresh "
         "token then signs the device out.",
     )
