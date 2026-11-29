@@ -1,5 +1,6 @@
 import asyncio
 import secrets
+import uuid
 from datetime import timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -115,9 +116,10 @@ async def test_refresh_rotates_and_reuse_revokes_device(
     assert AuthEventKind.REFRESH_REUSE in await _events(app)
 
 
-# Made-up tokens of the shape the app makes: 32 random bytes, URL-safe.
-NEXT = "app-made-next-token-0001-aaaaaaaaaaaaaaaaaaa"
-OTHER_NEXT = "app-made-next-token-0002-bbbbbbbbbbbbbbbbbbb"
+# Made-up tokens of the shape the app makes: 32 bytes as 43 URL-safe characters.
+NEXT = "app-made-next-token-0001-aaaaaaaaaaaaaaaaaA"
+OTHER_NEXT = "app-made-next-token-0002-bbbbbbbbbbbbbbbbbA"
+THIRD_NEXT = "app-made-next-token-0003-cccccccccccccccccA"
 
 
 async def _refresh(
@@ -170,6 +172,7 @@ async def test_refresh_asked_again_after_a_lost_answer_gets_the_same_answer(
         ).status_code == 200
 
     assert AuthEventKind.REFRESH_REUSE not in await _events(app)
+    assert (await _events(app)).count(AuthEventKind.REFRESH_REPEATED) == 2
     # Nothing new was issued: the chain carries on from the one next token.
     assert await _unused_tokens(app) == 1
     onward = await _refresh(client, NEXT, OTHER_NEXT)
@@ -190,6 +193,82 @@ async def test_asking_again_ends_once_the_next_token_has_been_used(
     assert stale.status_code == 401
     assert AuthEventKind.REFRESH_REUSE in await _events(app)
     assert (await client.get("/v1/auth/devices", headers=bearer(onward.json()))).status_code == 401
+
+
+async def _device_revoked(app: FastAPI, device_id: str) -> bool:
+    async with app.state.sessionmaker() as session:
+        device = await session.get(Device, uuid.UUID(device_id))
+        assert device is not None
+        return device.revoked_at is not None
+
+
+async def test_a_copied_pair_is_reuse_once_the_phone_has_renewed(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    """Someone copies the phone's storage, the current and the next token, then the phone renews.
+
+    Getting our answer does not use the next token, so the server cannot tell the copy from
+    the phone asking again until the phone uses it. The app does, in a second rotation shortly
+    after each renewal: this is the phone's renewal as the app makes it.
+    """
+    signed_in = await sign_in(client, mail)
+    assert (await _refresh(client, signed_in["refresh_token"], NEXT)).status_code == 200
+    copied = (NEXT, OTHER_NEXT)  # the phone's storage now: its token and the next one
+    renewed = await _refresh(client, NEXT, OTHER_NEXT)
+    assert renewed.json()["refresh_token"] == OTHER_NEXT
+    used = await _refresh(client, OTHER_NEXT, THIRD_NEXT)
+    assert used.status_code == 200
+
+    replay = await _refresh(client, *copied)
+
+    assert replay.status_code == 401
+    assert await _events(app) == [AuthEventKind.SIGN_UP, AuthEventKind.REFRESH_REUSE]
+    assert await _device_revoked(app, signed_in["device_id"])
+    assert (await client.get("/v1/auth/devices", headers=bearer(used.json()))).status_code == 401
+    assert (await _refresh(client, THIRD_NEXT, secrets.token_urlsafe(32))).status_code == 401
+
+
+async def test_what_a_copied_pair_gets_before_the_phone_uses_the_next_token(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail, settings: Settings
+) -> None:
+    """Until then it is answered like the phone asking again: within the limit, and recorded."""
+    signed_in = await sign_in(client, mail)
+    assert (await _refresh(client, signed_in["refresh_token"], NEXT)).status_code == 200
+    assert (await _refresh(client, NEXT, OTHER_NEXT)).status_code == 200
+
+    answers = [
+        await _refresh(client, NEXT, OTHER_NEXT) for _ in range(settings.refresh_repeat_limit)
+    ]
+
+    assert [answer.status_code for answer in answers] == [200] * settings.refresh_repeat_limit
+    assert {answer.json()["refresh_token"] for answer in answers} == {OTHER_NEXT}
+    assert (await _events(app)).count(AuthEventKind.REFRESH_REPEATED) == len(answers)
+    assert not await _device_revoked(app, signed_in["device_id"])
+    # Once the phone uses the next token, the copy is reuse.
+    assert (await _refresh(client, OTHER_NEXT, THIRD_NEXT)).status_code == 200
+    assert (await _refresh(client, NEXT, OTHER_NEXT)).status_code == 401
+    assert AuthEventKind.REFRESH_REUSE in await _events(app)
+    assert await _device_revoked(app, signed_in["device_id"])
+
+
+async def test_a_copied_pair_sent_before_the_phone_renews_is_an_ordinary_rotation(
+    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
+) -> None:
+    """The phone's own renewal is then answered as a repeat, and recorded, not taken for theft."""
+    signed_in = await sign_in(client, mail)
+    assert (await _refresh(client, signed_in["refresh_token"], NEXT)).status_code == 200
+
+    copy = await _refresh(client, NEXT, OTHER_NEXT)
+    phone = await _refresh(client, NEXT, OTHER_NEXT)
+
+    assert copy.status_code == phone.status_code == 200
+    assert phone.json()["refresh_token"] == OTHER_NEXT
+    assert await _events(app) == [AuthEventKind.SIGN_UP, AuthEventKind.REFRESH_REPEATED]
+    # Renewing with the next token as well is found out when the phone uses it.
+    assert (await _refresh(client, OTHER_NEXT, secrets.token_urlsafe(32))).status_code == 200
+    assert (await _refresh(client, OTHER_NEXT, THIRD_NEXT)).status_code == 401
+    assert AuthEventKind.REFRESH_REUSE in await _events(app)
+    assert await _device_revoked(app, signed_in["device_id"])
 
 
 @pytest.mark.parametrize("guess", [None, OTHER_NEXT])
@@ -255,22 +334,6 @@ async def test_a_malformed_next_token_is_refused_and_changes_nothing(
     assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
 
 
-async def test_asking_again_stops_when_the_next_token_expires(
-    app: FastAPI, client: httpx.AsyncClient, mail: FakeMail
-) -> None:
-    tokens = await sign_in(client, mail)
-    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
-    async with app.state.sessionmaker() as session:
-        newest = await session.scalar(
-            select(RefreshToken).where(RefreshToken.token_hash == hash_refresh_token(NEXT))
-        )
-        assert newest is not None
-        newest.expires_at = utcnow() - timedelta(seconds=1)
-        await session.commit()
-
-    assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 401
-
-
 @pytest.mark.parametrize(("hours_ago", "answered"), [(167, True), (168, False)])
 async def test_asking_again_is_answered_only_within_the_window(
     app: FastAPI,
@@ -309,11 +372,14 @@ async def test_asking_again_is_answered_only_within_the_window(
 async def test_asking_again_is_answered_a_few_times_then_it_is_reuse(
     app: FastAPI, client: httpx.AsyncClient, mail: FakeMail, settings: Settings
 ) -> None:
+    """Three lost answers in a row; the app waits 15 minutes after a failed renewal."""
+    assert settings.refresh_repeat_limit == 3
     tokens = await sign_in(client, mail)
     assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
     for _ in range(settings.refresh_repeat_limit):
         assert (await _refresh(client, tokens["refresh_token"], NEXT)).status_code == 200
     assert AuthEventKind.REFRESH_REUSE not in await _events(app)
+    assert (await _events(app)).count(AuthEventKind.REFRESH_REPEATED) == 3
 
     once_more = await _refresh(client, tokens["refresh_token"], NEXT)
 

@@ -49,12 +49,15 @@ class Settings(BaseSettings):
     access_token_ttl_seconds: int = Field(default=600, ge=60, le=3600)
     refresh_token_ttl_days: int = Field(default=30, ge=1, le=180)
     refresh_repeat_limit: int = Field(
-        default=5,
+        default=3,
         ge=0,
         le=20,
         description="How many times a refresh whose answer never reached the phone is "
-        "answered again, when the phone names the token it was rotated to. 0 turns it off: "
-        "every second use of a refresh token then signs the device out.",
+        "answered again, when the phone names the token it was rotated to. 3 covers three "
+        "lost answers in a row; the app waits 15 minutes after a failed renewal before it "
+        "tries again (once more at a cold start). Each repeat is an access token for whoever "
+        "holds the two tokens, so keep it low. 0 turns it off: every second use of a refresh "
+        "token then signs the device out.",
     )
     refresh_repeat_window_hours: int = Field(
         default=168,
