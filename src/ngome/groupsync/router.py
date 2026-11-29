@@ -218,7 +218,8 @@ async def _serve(request: Request, space: str, operation: Operation) -> JSONResp
 @router.post("/{space}")
 async def create_space(request: Request, space: str) -> JSONResponse:
     """Owner: make the space. Body ``{"licence": "pclic.1...."}``; the signer becomes its
-    owner and first member. Only "valid until" is kept from the licence."""
+    owner and first member. Of the licence only "valid until" and a keyed digest, which
+    counts the spaces it holds, are kept."""
 
     async def run(session: AsyncSession, _: BlobStore, state: GroupSync, call: Call) -> Answer:
         return await service.create(session, state, call)
@@ -293,7 +294,8 @@ async def push_batch(request: Request, space: str) -> JSONResponse:
 
 @router.get("/{space}/batches")
 async def pull_batches(request: Request, space: str) -> JSONResponse:
-    """Member: the batches for the signer after cursor ``since``, with ``next`` and ``more``."""
+    """Member: the batches for the signer after cursor ``since``, with ``next``, ``more``,
+    ``readOnly`` and ``missed``."""
     given = request.query_params.getlist("since")
     since = given[0] if given else None
 

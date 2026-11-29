@@ -11,6 +11,8 @@ Postgres. Every key, licence and batch here is made up.
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import os
 import random
@@ -31,7 +33,7 @@ from alembic.config import Config
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from pydantic import ValidationError
-from sqlalchemy import delete, func, inspect, select
+from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ngome.api.app import create_app
@@ -44,7 +46,14 @@ from ngome.db.session import create_engine, create_sessionmaker
 from ngome.groupsync import licence as licences
 from ngome.groupsync import repair, service
 from ngome.groupsync.licence import Ed25519LicenceVerifier, LicenceResult
-from ngome.groupsync.models import SyncBatch, SyncMember, SyncNonce, SyncPendingBlob, SyncSpace
+from ngome.groupsync.models import (
+    SyncBatch,
+    SyncLicence,
+    SyncMember,
+    SyncNonce,
+    SyncPendingBlob,
+    SyncSpace,
+)
 from ngome.groupsync.protocol import (
     CLOCK_WINDOW_MS,
     FIRST_CURSOR_FLOOR,
@@ -179,12 +188,26 @@ def test_signature_good_forged_changed_body_old_clock() -> None:
     )
 
 
+# The key a licence's digest is made with in these tests: made up, like every key here.
+DIGEST_KEY = b"test-digest-key-" + b"z" * 32
+
+
+def _verifier(public_key: str | None) -> Ed25519LicenceVerifier:
+    return Ed25519LicenceVerifier(public_key, digest_key=DIGEST_KEY)
+
+
+def _digest(token: str) -> bytes:
+    """What the server keeps of a licence: HMAC-SHA256 over its signed part."""
+    signed = token.rsplit(".", 1)[0].encode()
+    return hmac.new(DIGEST_KEY, b"sync-licence\x1f" + signed, hashlib.sha256).digest()
+
+
 def test_licence_verifier() -> None:
     seed = new_licence_seed()
-    verifier = Ed25519LicenceVerifier(licences.public_key_of(seed))
+    verifier = _verifier(licences.public_key_of(seed))
     now = service.wall_clock_ms()
     good = licence(seed, now_ms=now, expires_ms=now + 1000)
-    assert verifier.verify(good, now) == LicenceResult(valid_until=now + 1000)
+    assert verifier.verify(good, now) == LicenceResult(valid_until=now + 1000, digest=_digest(good))
     assert verifier.verify(good, now + 2000) == LicenceResult(why="expired")
     business = licence(seed, now_ms=now, expires_ms=now + 1000, features=("business",))
     assert verifier.verify(business, now) == LicenceResult(why="feature")
@@ -193,15 +216,15 @@ def test_licence_verifier() -> None:
     other = licence(new_licence_seed(), now_ms=now, expires_ms=now + 1000)
     assert verifier.verify(other, now) == LicenceResult(why="signature")
     # No key configured: every licence is refused.
-    assert Ed25519LicenceVerifier("").verify(good, now) == LicenceResult(why="no_key")
-    assert Ed25519LicenceVerifier(None).verify(good, now) == LicenceResult(why="no_key")
+    assert _verifier("").verify(good, now) == LicenceResult(why="no_key")
+    assert _verifier(None).verify(good, now) == LicenceResult(why="no_key")
     for nonsense in ("nonsense", "", None, 5, "pclic.2.a.b", "a.b.c.d", good + "." + "x" * 4096):
         assert verifier.verify(nonsense, now) == LicenceResult(why="malformed")
 
 
 def test_licence_payload_must_be_what_is_planned() -> None:
     seed = new_licence_seed()
-    verifier = Ed25519LicenceVerifier(licences.public_key_of(seed))
+    verifier = _verifier(licences.public_key_of(seed))
     now = service.wall_clock_ms()
 
     def signed(payload: bytes) -> str:
@@ -401,7 +424,7 @@ async def _wipe(app: FastAPI) -> None:
         ]
         for key in keys:
             await store.delete(key)
-        for table in (SyncBatch, SyncMember, SyncSpace, SyncNonce, SyncPendingBlob):
+        for table in (SyncBatch, SyncMember, SyncSpace, SyncLicence, SyncNonce, SyncPendingBlob):
             await session.execute(delete(table))
         await session.execute(delete(BlobDeletion).where(BlobDeletion.object_key.like("sync/%")))
         await session.commit()
@@ -501,6 +524,7 @@ async def test_two_members_push_and_pull(sync: Sync) -> None:
     assert from_b64url(got["data"]) == padded(2048, 1)
     assert (janes.data["next"], janes.data["more"]) == (start + 2, False)
     assert janes.data["readOnly"] is False
+    assert janes.data["missed"] is False
 
     owners = await sync.pull(owner, space)
     assert [b["from"] for b in owners.data["batches"]] == [jane.key]
@@ -994,8 +1018,18 @@ def test_sync_tables_link_to_no_account() -> None:
         if table.name.startswith("sync_")
     }
     assert columns == {
-        "sync_spaces": {"id", "owner_key", "valid_until", "first_cursor", "last_cursor"},
-        "sync_members": {"space_id", "key", "added_at", "acked"},
+        "sync_licences": {"digest", "spaces", "valid_until"},
+        "sync_spaces": {
+            "id",
+            "owner_key",
+            "valid_until",
+            "first_cursor",
+            "last_cursor",
+            "licence",
+            "stored_batches",
+            "stored_bytes",
+        },
+        "sync_members": {"space_id", "key", "added_at", "acked", "pulled_on", "missed_upto"},
         "sync_batches": {
             "space_id",
             "cursor",
@@ -1018,12 +1052,14 @@ def test_sync_tables_link_to_no_account() -> None:
             assert not any(k.column.table.name.startswith("sync_") for k in table.foreign_keys)
 
 
-async def test_sign_in_plays_no_part_and_only_valid_until_is_kept_of_the_licence(
+async def test_sign_in_plays_no_part_and_of_the_licence_only_valid_until_and_a_digest_are_kept(
     sync: Sync,
 ) -> None:
     owner = new_member()
     space = random_id()
-    token = sync.licence()
+    account = "made-up-account-4f2a9c"
+    now = sync.clock.ms
+    token = licences.mint(sync.seed, expires_ms=now + 365 * DAY_MS, issued_ms=now, account=account)
     before = await _other_rows(sync)
     # An account's bearer token is neither needed nor looked at.
     made = await sync.call(
@@ -1049,8 +1085,44 @@ async def test_sign_in_plays_no_part_and_only_valid_until_is_kept_of_the_licence
         sync.clock.ms + 365 * DAY_MS,
         row.first_cursor,
     )
+    # The licence is kept as a digest keyed by the server: of the licence, not of the
+    # account in it, which the server could match to its accounts.
+    assert row.licence == _server_digest(sync, token)
+    pepper = sync.app.state.settings.contact_pepper.get_secret_value().encode()
+    of_account = hmac.new(pepper, b"sync-licence\x1f" + account.encode(), hashlib.sha256)
+    payload, signature = token.split(".")[2:]
+    stored = await _sync_values(sync)
+    for kept in (token, payload, signature, account, of_account.digest()):
+        assert not any(_holds(value, kept) for value in stored), kept
     # Nothing was written outside the sync tables.
     assert await _other_rows(sync) == before
+
+
+def _server_digest(sync: Sync, token: str) -> bytes:
+    """What this server keeps of ``token``: HMAC-SHA256 over its signed part, keyed with its
+    contact pepper."""
+    pepper = sync.app.state.settings.contact_pepper.get_secret_value().encode()
+    signed = token.rsplit(".", 1)[0].encode()
+    return hmac.new(pepper, b"sync-licence\x1f" + signed, hashlib.sha256).digest()
+
+
+async def _sync_values(sync: Sync) -> list[Any]:
+    """Every value in every row of the sync tables."""
+    values: list[Any] = []
+    async with sync.maker() as session:
+        for table in Base.metadata.sorted_tables:
+            if table.name.startswith("sync_"):
+                for row in await session.execute(select(table)):
+                    values += list(row)
+    return values
+
+
+def _holds(value: Any, kept: str | bytes) -> bool:
+    if isinstance(kept, str) and isinstance(value, str):
+        return kept in value
+    if isinstance(kept, bytes) and isinstance(value, bytes):
+        return kept in value
+    return False
 
 
 async def _other_rows(sync: Sync) -> dict[str, int]:
@@ -1533,7 +1605,7 @@ def test_the_licence_command_makes_a_pair_and_mints_without_showing_the_private_
     assert capsys.readouterr().out.strip() == public
 
     now = service.wall_clock_ms()
-    verifier = Ed25519LicenceVerifier(public)
+    verifier = _verifier(public)
     licences.main(["mint", "--key-file", str(key_file), "--days", "30"])
     minted = capsys.readouterr()
     assert private not in minted.out + minted.err
@@ -2619,9 +2691,7 @@ def test_keys_of_small_order_are_refused(tmp_path: Path) -> None:
     assert check_signature(parts, "GET", "/v1/spaces/x", b"", now) == "malformed"
     licence_text = "pclic.1." + b64url(b'{"v":1,"exp":9999999999999,"features":["group-sync"]}')
     forged_licence = f"{licence_text}.{forged}"
-    assert Ed25519LicenceVerifier(b64url(identity)).verify(forged_licence, now) == LicenceResult(
-        why="signature"
-    )
+    assert _verifier(b64url(identity)).verify(forged_licence, now) == LicenceResult(why="signature")
 
     # Real keys are untouched.
     member = new_member()
@@ -2718,3 +2788,577 @@ async def test_the_size_cap_holds_for_a_body_sent_in_chunks(sync: Sync) -> None:
     )
     assert (refused.status_code, refused.json()) == (413, {"error": "too_large"})
     assert sent <= MAX_BATCH_BYTES + 128 * 1024  # stopped reading just past the cap
+
+
+# ---------------------------------------------------------------- quotas (decision 0038)
+
+
+async def _licence_spaces(sync: Sync, token: str) -> int | None:
+    """How many spaces the server counts on ``token``, or None when it keeps no row for it."""
+    async with sync.maker() as session:
+        return await session.scalar(
+            select(SyncLicence.spaces).where(SyncLicence.digest == _server_digest(sync, token))
+        )
+
+
+async def _held_by(sync: Sync, token: str) -> int:
+    """How many spaces hold ``token``, counted from the spaces themselves."""
+    return await sync.count(SyncSpace, SyncSpace.licence == _server_digest(sync, token))
+
+
+async def _stored(sync: Sync, space: str) -> tuple[int, int]:
+    """What the space's row says it stores: batches and bytes."""
+    async with sync.maker() as session:
+        row = (
+            await session.execute(
+                select(SyncSpace.stored_batches, SyncSpace.stored_bytes).where(
+                    SyncSpace.id == space
+                )
+            )
+        ).one()
+    return row.stored_batches, row.stored_bytes
+
+
+async def _counted(sync: Sync, space: str) -> tuple[int, int]:
+    """What the space stores, counted from its batches."""
+    async with sync.maker() as session:
+        row = (
+            await session.execute(
+                select(func.count(), func.coalesce(func.sum(SyncBatch.size), 0)).where(
+                    SyncBatch.space_id == space
+                )
+            )
+        ).one()
+    return row[0], row[1]
+
+
+async def _make(sync: Sync, token: str, owner: Member | None = None) -> tuple[Result, str]:
+    space = random_id()
+    made = await sync.call(
+        owner or new_member(), "POST", f"/v1/spaces/{space}", body={"licence": token}
+    )
+    return made, space
+
+
+def test_a_licence_has_one_digest_keyed_by_the_server() -> None:
+    seed = new_licence_seed()
+    public = licences.public_key_of(seed)
+    verifier = _verifier(public)
+    now = service.wall_clock_ms()
+    one = licence(seed, now_ms=now, expires_ms=now + DAY_MS)
+    digest = verifier.verify(one, now).digest
+    assert digest is not None
+    assert len(digest) == 32
+    assert verifier.verify(one, now + 1000).digest == digest
+    # The same account's next licence (the account in these is "test") is another licence.
+    following = licence(seed, now_ms=now + 1, expires_ms=now + DAY_MS)
+    assert verifier.verify(following, now).digest not in (None, digest)
+    # One licence has one digest however its signature is spelled: base64url of 64 bytes
+    # leaves four spare bits in the last character, which decode to the same signature.
+    signed, signature = one.rsplit(".", 1)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    spellings = [
+        f"{signed}.{signature[:-1]}{last}"
+        for last in alphabet
+        if last != signature[-1] and from_b64url(signature[:-1] + last) == from_b64url(signature)
+    ]
+    assert len(spellings) == 15
+    assert {verifier.verify(spelling, now).digest for spelling in spellings} == {digest}
+    # Keyed: without the server's key, a licence does not give its digest.
+    other = Ed25519LicenceVerifier(public, digest_key=b"another-server-" + b"k" * 32)
+    assert other.verify(one, now).digest not in (None, digest)
+    assert hashlib.sha256(b"sync-licence\x1f" + signed.encode()).digest() != digest
+
+
+async def test_one_licence_holds_so_many_spaces(make_sync: MakeSync) -> None:
+    """What the review found: one licence made five spaces for five keys. Now it holds as
+    many as the setting says, a deleted one gives its place back, and a refusal writes
+    nothing."""
+    sync = await make_sync(group_sync_spaces_per_licence=3)
+    token = sync.licence()
+    owners = [new_member() for _ in range(3)]
+    spaces = []
+    for owner in owners:
+        made, space = await _make(sync, token, owner)
+        assert made.status == 201, made.data
+        spaces.append(space)
+    assert await _licence_spaces(sync, token) == 3
+
+    before = {table: await sync.count(table) for table in (SyncSpace, SyncMember, SyncNonce)}
+    refused, space = await _make(sync, token)
+    assert (refused.status, refused.data) == (409, {"error": "too_many_spaces"})
+    assert await sync.rows(space) == {"spaces": 0, "members": 0, "batches": 0}
+    assert before == {
+        table: await sync.count(table) for table in (SyncSpace, SyncMember, SyncNonce)
+    }
+
+    # Another licence has room of its own.
+    other = sync.licence(lasts_ms=200 * DAY_MS)
+    assert (await _make(sync, other))[0].status == 201
+    assert (await _licence_spaces(sync, token), await _licence_spaces(sync, other)) == (3, 1)
+
+    # Deleting a space gives its place back.
+    deleted = await sync.call(owners[0], "DELETE", f"/v1/spaces/{spaces[0]}")
+    assert deleted.status == 200
+    assert await _licence_spaces(sync, token) == 2
+    assert (await _make(sync, token))[0].status == 201
+    assert await _licence_spaces(sync, token) == await _held_by(sync, token) == 3
+
+
+async def test_renewing_moves_a_space_to_the_new_licence(make_sync: MakeSync) -> None:
+    sync = await make_sync(group_sync_spaces_per_licence=2)
+    owner = new_member()
+    first = sync.licence(lasts_ms=30 * DAY_MS)
+    made, space = await _make(sync, first, owner)
+    assert made.status == 201
+    renew = f"/v1/spaces/{space}/licence"
+
+    # A licence that moves "valid until" on takes the space over.
+    second = sync.licence(lasts_ms=365 * DAY_MS)
+    renewed = await sync.call(owner, "PUT", renew, body={"licence": second})
+    assert (renewed.status, renewed.data) == (200, {"validUntil": sync.clock.ms + 365 * DAY_MS})
+    assert (await _licence_spaces(sync, first), await _licence_spaces(sync, second)) == (0, 1)
+    assert await _held_by(sync, second) == 1
+
+    # The same one again, or one that does not move "valid until", changes nothing.
+    for token in (second, first):
+        again = await sync.call(owner, "PUT", renew, body={"licence": token})
+        assert (again.status, again.data["validUntil"]) == (200, sync.clock.ms + 365 * DAY_MS)
+    assert (await _licence_spaces(sync, first), await _licence_spaces(sync, second)) == (0, 1)
+
+    # A licence with no room left does not take it: the space stays as it was.
+    full = sync.licence(lasts_ms=400 * DAY_MS)
+    for _ in range(2):
+        assert (await _make(sync, full))[0].status == 201
+    refused = await sync.call(owner, "PUT", renew, body={"licence": full})
+    assert (refused.status, refused.data) == (409, {"error": "too_many_spaces"})
+    status = await sync.call(owner, "GET", f"/v1/spaces/{space}")
+    assert status.data["validUntil"] == sync.clock.ms + 365 * DAY_MS
+    assert (await _licence_spaces(sync, second), await _licence_spaces(sync, full)) == (1, 2)
+
+    # A licence's row goes once it has run out and holds no space, and not before.
+    assert (await _purge(sync, days=0)).sync_licences == 0
+    assert await _licence_spaces(sync, first) == 0
+    assert (await _purge(sync, days=32)).sync_licences == 1
+    assert await _licence_spaces(sync, first) is None
+    assert await _licence_spaces(sync, second) == 1
+
+
+async def test_a_full_space_takes_no_more_batches_and_pulls_go_on(make_sync: MakeSync) -> None:
+    sync = await make_sync(group_sync_max_space_batches=3)
+    owner, jane = new_member(), new_member()
+    space = await sync.new_space(owner)
+    await sync.add(owner, space, jane)
+    ids = [random_id() for _ in range(3)]
+    for batch_id in ids:
+        assert (await sync.push(owner, space, padded(1024), batch_id, jane.key)).status == 201
+    assert await _stored(sync, space) == (3, 3 * 1024)
+
+    over = await sync.push(owner, space, padded(1024), to=jane.key)
+    assert (over.status, over.data) == (409, {"error": "storage_full"})
+    # The same batch again adds nothing, so it still gets its cursor.
+    again = await sync.push(owner, space, padded(1024), ids[0], jane.key)
+    assert (again.status, again.data["duplicate"]) == (200, True)
+    # Pulls go on, and nothing of the refused push is left behind.
+    pulled = await sync.pull(jane, space)
+    assert (pulled.status, len(pulled.data["batches"])) == (200, 3)
+    assert await sync.count(SyncPendingBlob) == 0
+    assert await _stored(sync, space) == await _counted(sync, space) == (3, 3 * 1024)
+
+
+async def test_a_space_holds_so_many_bytes_and_what_everyone_pulled_makes_room(
+    make_sync: MakeSync,
+) -> None:
+    """Over half of a cap, the purge does not wait 90 days for batches everyone has pulled,
+    so a space that is used fills only with what members still have to pull."""
+    sync = await make_sync(group_sync_max_space_bytes=MAX_BATCH_BYTES, **MANY_AT_ONCE)
+    owner, jane = new_member(), new_member()
+    space = await sync.new_space(owner)
+    await sync.add(owner, space, jane)
+    for fill in (1, 2):
+        pushed = await sync.push(owner, space, padded(MAX_BATCH_BYTES // 2, fill), to=jane.key)
+        assert pushed.status == 201
+    over = await sync.push(owner, space, padded(1024), to=jane.key)
+    assert (over.status, over.error) == (409, "storage_full")
+
+    # Jane has not pulled them yet: nothing goes, however full.
+    assert (await _purge(sync)).sync_batches == 0
+    kept, _ = await _phone(sync, jane, space, 0)
+    await sync.pull(jane, space, kept)  # which says she holds them
+    assert (await _purge(sync)).sync_batches == 2
+    assert await _stored(sync, space) == await _counted(sync, space) == (0, 0)
+    assert (await sync.push(owner, space, padded(1024), to=jane.key)).status == 201
+
+
+async def test_a_space_under_half_its_caps_keeps_pulled_batches_their_90_days(
+    sync: Sync,
+) -> None:
+    owner, jane = new_member(), new_member()
+    space = await sync.new_space(owner)
+    await sync.add(owner, space, jane)
+    assert (await sync.push(owner, space, padded(1024), to=jane.key)).status == 201
+    kept, _ = await _phone(sync, jane, space, 0)
+    await sync.pull(jane, space, kept)
+    assert (await _purge(sync, days=89)).sync_batches == 0
+    assert (await _purge(sync, days=91)).sync_batches == 1
+    assert await _stored(sync, space) == (0, 0)
+
+
+async def test_batches_for_a_member_who_never_pulls_go_and_they_are_told(sync: Sync) -> None:
+    owner, jane, otieno = new_member(), new_member(), new_member()
+    space = await sync.new_space(owner, lasts_ms=400 * DAY_MS)
+    await sync.add(owner, space, jane)
+    await sync.add(owner, space, otieno)
+    start = await sync.first(space)
+    for to in (jane.key, otieno.key, None):
+        assert (await sync.push(owner, space, padded(1024), to=to)).status == 201
+    kept, _ = await _phone(sync, jane, space, 0)
+    await sync.pull(jane, space, kept)
+
+    # 91 days on, Otieno is not absent yet: what he has to pull waits for him.
+    result = await _purge(sync, days=91)
+    assert (result.sync_batches, result.sync_missed) == (1, 0)
+    # 181 days after he was added, he is: his batch and the one for everyone go.
+    result = await _purge(sync, days=181)
+    assert (result.sync_batches, result.sync_missed) == (2, 2)
+    assert await _stored(sync, space) == (0, 0)
+
+    # His next pull says he missed updates, and brings what came since.
+    sync.clock.ms += 182 * DAY_MS
+    assert (await sync.push(owner, space, padded(1024, 9), to=otieno.key)).status == 201
+    told = await sync.pull(otieno, space)
+    assert (told.data["missed"], steps(told, start)) == (True, [4])
+    # A lost answer, or a second phone, is told again; past it, it is not said.
+    assert (await sync.pull(otieno, space)).data["missed"] is True
+    after = await sync.pull(otieno, space, told.data["next"])
+    assert (after.data["missed"], after.data["batches"]) == (False, [])
+    # Nobody else missed anything.
+    assert (await sync.pull(jane, space, kept)).data["missed"] is False
+
+
+async def test_a_batch_another_member_still_needs_is_kept(sync: Sync) -> None:
+    """Otieno never pulls; Jane does, but has not pulled past the batch yet (her phone
+    kept failing). It stays for her, and goes only once she has it."""
+    owner, jane, otieno = new_member(), new_member(), new_member()
+    space = await sync.new_space(owner, lasts_ms=400 * DAY_MS)
+    await sync.add(owner, space, jane)
+    await sync.add(owner, space, otieno)
+    assert (await sync.push(owner, space, padded(1024))).status == 201  # for everyone
+
+    sync.clock.ms += 175 * DAY_MS
+    seen = await sync.pull(jane, space)  # from the start: she holds nothing yet
+    assert len(seen.data["batches"]) == 1
+    sync.clock.ms += 6 * DAY_MS
+    assert (await _purge(sync)).sync_batches == 0
+    await sync.pull(jane, space, seen.data["next"])
+    result = await _purge(sync)
+    assert (result.sync_batches, result.sync_missed) == (1, 1)
+    assert (await sync.pull(otieno, space)).data["missed"] is True
+    assert (await sync.pull(jane, space, seen.data["next"])).data["missed"] is False
+
+
+async def test_a_member_who_pulls_is_not_absent(sync: Sync) -> None:
+    owner, jane = new_member(), new_member()
+    space = await sync.new_space(owner, lasts_ms=400 * DAY_MS)
+    await sync.add(owner, space, jane)
+    start = await sync.first(space)
+    assert (await sync.push(owner, space, padded(1024), to=jane.key)).status == 201
+    # She pulls on day 100 but her phone never keeps the cursor: she still syncs.
+    sync.clock.ms += 100 * DAY_MS
+    assert steps(await sync.pull(jane, space), start) == [1]
+    async with sync.maker() as session:
+        day = await session.scalar(select(SyncMember.pulled_on).where(SyncMember.key == jane.key))
+    assert day == sync.clock.ms - sync.clock.ms % DAY_MS  # only the day is kept
+    sync.clock.ms += 100 * DAY_MS
+    assert (await _purge(sync)).sync_batches == 0
+    assert steps(await sync.pull(jane, space), start) == [1]
+
+
+class _HeldStore:
+    """The blob store, with every object read held until ``gate`` is set."""
+
+    def __init__(self, inner: BlobStore, gate: asyncio.Event) -> None:
+        self.inner = inner
+        self.gate = gate
+
+    async def open(self, key: str) -> AsyncIterator[bytes]:
+        await self.gate.wait()
+        return await self.inner.open(key)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
+async def test_only_so_many_pulls_go_on_at_once(make_sync: MakeSync) -> None:
+    sync = await make_sync(group_sync_pulls_per_key=1, group_sync_pulls_per_instance=2)
+    state = sync.app.state.group_sync
+    owner, jane, otieno = new_member(), new_member(), new_member()
+    space = await sync.new_space(owner)
+    for member in (jane, otieno):
+        await sync.add(owner, space, member)
+        assert (await sync.push(owner, space, padded(1024), to=member.key)).status == 201
+    working = sync.app.state.blob_store
+    gate = asyncio.Event()
+    sync.app.state.blob_store = _HeldStore(working, gate)
+
+    async def places(count: int) -> None:
+        for _ in range(200):
+            if len(state.pulls) == count:
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"{len(state.pulls)} pulls going on, not {count}")
+
+    try:
+        janes = asyncio.create_task(sync.pull(jane, space))
+        await places(1)
+        # The same key has no second place; another key has one.
+        busy = await sync.pull(jane, space)
+        assert (busy.status, busy.data) == (503, {"error": "busy"})
+        otienos = asyncio.create_task(sync.pull(otieno, space))
+        await places(2)
+        # The instance has none left, for anyone.
+        assert (await sync.pull(owner, space)).error == "busy"
+        # What is not a pull is not held up.
+        assert (await sync.call(owner, "GET", f"/v1/spaces/{space}")).status == 200
+        assert (await sync.push(jane, space, padded(1024))).status == 201
+        assert (await sync.client.get("/health")).status_code == 200
+        # A refused pull wrote nothing: the same signed request is taken once there is room.
+        gate.set()
+        answers = await asyncio.gather(janes, otienos)
+        assert [len(a.data["batches"]) for a in answers] == [1, 1]
+        assert len(state.pulls) == 0
+        copy = await sync.client.get(f"/v1/spaces/{space}/batches?since=0", headers=busy.signed)
+        assert copy.status_code == 200
+    finally:
+        sync.app.state.blob_store = working
+
+    # A pull that fails gives its place back.
+    class Broken(MemoryBlobStore):
+        async def open(self, key: str) -> AsyncIterator[bytes]:
+            raise OSError("store unavailable")
+
+    sync.app.state.blob_store = Broken()
+    try:
+        assert (await sync.pull(jane, space)).status == 500
+    finally:
+        sync.app.state.blob_store = working
+    assert len(state.pulls) == 0
+
+
+async def test_a_dropped_lost_batch_comes_off_the_count_and_is_told(sync: Sync) -> None:
+    owner, jane = new_member(), new_member()
+    space = random_id()
+    start = await _made(sync, owner, jane, space, 4)
+    await sync.store.delete((await sync.object_keys(space))[1])
+    async with sync.maker() as session:
+        dropped = await repair.lost_batches(session, sync.store, drop=True)
+    assert dropped.dropped == 1
+    assert await _stored(sync, space) == await _counted(sync, space) == (3, 3 * 1024)
+    # Her phone, stopped before it, is told it missed an update, and carries on.
+    told = await sync.pull(jane, space, start + 1)
+    assert (told.data["missed"], steps(told, start)) == (True, [3, 4])
+    assert (await sync.pull(jane, space, told.data["next"])).data["missed"] is False
+
+
+def test_the_quota_settings_are_checked(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    assert (
+        settings.group_sync_spaces_per_licence,
+        settings.group_sync_max_space_batches,
+        settings.group_sync_max_space_bytes,
+        settings.group_sync_pulls_per_key,
+        settings.group_sync_pulls_per_instance,
+        settings.retention_sync_absent_member_days,
+    ) == (10, 20_000, 256 * 1024 * 1024, 2, 8, 180)
+    # A space can always take the largest batch.
+    with pytest.raises(ValidationError):
+        make_settings(tmp_path, group_sync_max_space_bytes=MAX_BATCH_BYTES - 1)
+    for name in ("group_sync_spaces_per_licence", "group_sync_pulls_per_instance"):
+        with pytest.raises(ValidationError):
+            make_settings(tmp_path, **{name: 0})
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_the_migration_counts_what_spaces_already_store(backend: str, tmp_path: Path) -> None:
+    url = POSTGRES_URL if backend == "postgres" else f"sqlite+aiosqlite:///{tmp_path / 'q.db'}"
+    assert url is not None
+    engine = create_engine(url)
+    space, empty, key = random_id(), random_id(), "k" * 43
+    try:
+        await upgrade_to_head(engine, ALEMBIC_INI)
+        async with engine.begin() as connection:
+            await connection.run_sync(_downgrade, "0010")
+        async with engine.begin() as connection:
+            for made in (space, empty):
+                await connection.execute(
+                    text(
+                        "INSERT INTO sync_spaces (id, owner_key, valid_until, first_cursor, "
+                        "last_cursor) VALUES (:id, :key, 1, 0, 3)"
+                    ),
+                    {"id": made, "key": key},
+                )
+            await connection.execute(
+                text(
+                    "INSERT INTO sync_members (space_id, key, added_at, acked) "
+                    "VALUES (:id, :key, 1, 0)"
+                ),
+                {"id": space, "key": key},
+            )
+            for cursor, size in ((1, 1024), (2, 2048), (3, 4096)):
+                await connection.execute(
+                    text(
+                        "INSERT INTO sync_batches (space_id, cursor, batch_id, author, size, "
+                        "hash, at, object_key) VALUES (:id, :cursor, :batch, :key, :size, "
+                        "'h', 1, :object)"
+                    ),
+                    {
+                        "id": space,
+                        "cursor": cursor,
+                        "batch": random_id(),
+                        "key": key,
+                        "size": size,
+                        "object": f"sync/{secrets.token_hex(16)}",
+                    },
+                )
+        await upgrade_to_head(engine, ALEMBIC_INI)
+        async with create_sessionmaker(engine)() as session:
+            counts = {
+                row.id: (row.stored_batches, row.stored_bytes, row.licence)
+                for row in await session.execute(
+                    select(
+                        SyncSpace.id,
+                        SyncSpace.stored_batches,
+                        SyncSpace.stored_bytes,
+                        SyncSpace.licence,
+                    ).where(SyncSpace.id.in_([space, empty]))
+                )
+            }
+            member = (
+                await session.execute(
+                    select(SyncMember.pulled_on, SyncMember.missed_upto).where(
+                        SyncMember.space_id == space
+                    )
+                )
+            ).one()
+        assert counts == {space: (3, 7168, None), empty: (0, 0, None)}
+        assert tuple(member) == (0, 0)
+    finally:
+        async with create_sessionmaker(engine)() as session:
+            for table in (SyncBatch, SyncMember):
+                await session.execute(delete(table).where(table.space_id.in_([space, empty])))
+            await session.execute(delete(SyncSpace).where(SyncSpace.id.in_([space, empty])))
+            await session.commit()
+        await engine.dispose()
+
+
+# ------------------------------------------------- quotas with several instances (Postgres)
+
+
+@postgres_only
+async def test_spaces_made_at_once_with_one_licence_stay_within_its_count(
+    make_sync: MakeSync,
+) -> None:
+    one = await make_sync(group_sync_spaces_per_licence=3, **MANY_AT_ONCE)
+    two = await make_sync(group_sync_spaces_per_licence=3, **MANY_AT_ONCE)
+    token = one.licence()
+    made = await asyncio.gather(*(_make(one if n % 2 else two, token) for n in range(12)))
+    answers = sorted((result.status, result.error) for result, _ in made)
+    assert answers == [(201, None)] * 3 + [(409, "too_many_spaces")] * 9
+    assert await _licence_spaces(one, token) == await _held_by(one, token) == 3
+
+
+@postgres_only
+async def test_pushes_at_once_stay_within_a_spaces_caps(make_sync: MakeSync) -> None:
+    limits = {
+        "group_sync_key_pushes_per_minute": 10_000,
+        "group_sync_key_requests_per_minute": 10_000,
+        **MANY_AT_ONCE,
+    }
+    # By batches, then by bytes.
+    for caps, size, fits in (
+        ({"group_sync_max_space_batches": 5}, 1024, 5),
+        ({"group_sync_max_space_bytes": MAX_BATCH_BYTES}, MAX_BATCH_BYTES // 4, 4),
+    ):
+        one = await make_sync(**limits, **caps)
+        two = await make_sync(**limits, **caps)
+        owner, jane = new_member(), new_member()
+        space = await one.new_space(owner)
+        await one.add(owner, space, jane)
+        pushes = [
+            (one if n % 2 else two).push(owner if n % 3 else jane, space, padded(size, n))
+            for n in range(16)
+        ]
+        results = await asyncio.gather(*pushes)
+        answers = sorted((r.status, r.error) for r in results)
+        assert answers == [(201, None)] * fits + [(409, "storage_full")] * (16 - fits)
+        assert await _stored(one, space) == await _counted(one, space) == (fits, fits * size)
+        assert await one.count(SyncPendingBlob) == 0
+
+
+@postgres_only
+async def test_licence_counts_hold_while_spaces_are_made_renewed_and_deleted_at_once(
+    make_sync: MakeSync,
+) -> None:
+    one = await make_sync(group_sync_spaces_per_licence=4, **MANY_AT_ONCE)
+    two = await make_sync(group_sync_spaces_per_licence=4, **MANY_AT_ONCE)
+    old = one.licence(lasts_ms=30 * DAY_MS)
+    new = one.licence(lasts_ms=365 * DAY_MS)
+    owners = [new_member() for _ in range(3)]
+    spaces = []
+    for owner in owners:
+        made, space = await _make(one, old, owner)
+        assert made.status == 201
+        spaces.append(space)
+
+    async def renew(sync: Sync, owner: Member, space: str) -> Result:
+        return await sync.call(owner, "PUT", f"/v1/spaces/{space}/licence", body={"licence": new})
+
+    async def remove(sync: Sync, owner: Member, space: str) -> Result:
+        return await sync.call(owner, "DELETE", f"/v1/spaces/{space}")
+
+    async def make(sync: Sync, token: str) -> Result:
+        return (await _make(sync, token))[0]
+
+    onto_new = [
+        renew(one, owners[0], spaces[0]),
+        renew(two, owners[1], spaces[1]),
+        make(one, new),
+        make(two, new),
+        make(one, new),
+    ]
+    others = [remove(two, owners[2], spaces[2]), make(one, old), make(two, old)]
+    results = await asyncio.gather(*onto_new, *others)
+    # Five tried to go onto the new licence, which holds four.
+    assert sum(r.status in (200, 201) for r in results[:5]) == 4
+    assert [r.error for r in results[:5] if r.status == 409] == ["too_many_spaces"]
+    assert [r.status for r in results[5:]] == [200, 201, 201]
+    for token in (old, new):
+        assert await _licence_spaces(one, token) == await _held_by(one, token)
+    assert await _licence_spaces(one, new) == 4
+
+
+@postgres_only
+async def test_the_counts_hold_while_the_purge_deletes_and_pushes_come_in(
+    make_sync: MakeSync,
+) -> None:
+    limits = {
+        "group_sync_key_pushes_per_minute": 10_000,
+        "group_sync_key_requests_per_minute": 10_000,
+        "group_sync_max_space_batches": 40,
+        **MANY_AT_ONCE,
+    }
+    one = await make_sync(**limits)
+    two = await make_sync(**limits)
+    owner, jane = new_member(), new_member()
+    space = await one.new_space(owner)
+    await one.add(owner, space, jane)
+    for n in range(25):
+        assert (await one.push(owner, space, padded(1024, n), to=jane.key)).status == 201
+    kept, _ = await _phone(one, jane, space, 0)
+    await one.pull(jane, space, kept)
+
+    pushes = [two.push(owner, space, padded(2048, n), to=jane.key) for n in range(10)]
+    purged, pushed = await asyncio.gather(_purge(one), asyncio.gather(*pushes))
+    assert [p.status for p in pushed] == [201] * 10
+    assert purged.sync_batches == 25
+    assert await _stored(one, space) == await _counted(one, space) == (10, 10 * 2048)

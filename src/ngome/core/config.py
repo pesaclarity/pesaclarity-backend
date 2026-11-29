@@ -258,6 +258,52 @@ class Settings(BaseSettings):
         description="The same places on one instance in all, so slow or stalled uploads "
         "cannot take the instance's capacity from sign-in and the vault.",
     )
+    # Quotas (decision 0038): what one licence and one space may take of the database, the
+    # blob store and an instance's memory, which sign-in and the vault share.
+    group_sync_spaces_per_licence: int = Field(
+        default=10,
+        ge=1,
+        le=10_000,
+        description="Spaces one licence may hold at once. A deleted space gives its place "
+        "back; renewing with a new licence moves the space to that licence. Over it, making "
+        "a space is refused (too_many_spaces).",
+    )
+    group_sync_max_space_batches: int = Field(
+        default=20_000,
+        ge=1,
+        le=10_000_000,
+        description="Batches one space may store. A push over it is refused (storage_full); "
+        "pulls go on. Each costs a row of about 560 bytes in Postgres.",
+    )
+    group_sync_max_space_bytes: int = Field(
+        default=256 * 1024 * 1024,
+        # At least the largest batch (1 MiB), so a space can always take one.
+        ge=1024 * 1024,
+        description="Padded bytes of batches one space may store in the blob store. A push "
+        "over it is refused (storage_full); pulls go on.",
+    )
+    group_sync_pulls_per_key: int = Field(
+        default=2,
+        ge=1,
+        le=1000,
+        description="Pulls one member key may have going on at once in one space, on one "
+        "instance. Over it a pull is refused (busy), and the app tries again.",
+    )
+    group_sync_pulls_per_instance: int = Field(
+        default=8,
+        ge=1,
+        le=1000,
+        description="Pulls going on at once on one instance. Each holds up to about 8 MiB "
+        "(4 MiB of batches and their base64) while it reads them and builds its answer; over "
+        "it a pull is refused (busy).",
+    )
+    retention_sync_absent_member_days: int = Field(
+        default=180,
+        ge=1,
+        le=3650,
+        description="A member who has not pulled for this long is absent: retention keeps "
+        "no batch for them past its minimum, and their next pull says they missed updates.",
+    )
     retention_sync_batch_days: int = Field(
         default=90,
         ge=1,

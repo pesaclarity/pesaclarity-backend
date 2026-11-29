@@ -8,8 +8,16 @@ real issuer can change it without touching the routes::
 ``payload`` is base64url JSON ``{"v": 1, "acct": "...", "plan": "premium", "features":
 ["group-sync", ...], "iat": <ms>, "exp": <ms>}``. ``signature`` is Ed25519 over the ASCII
 text ``pclic.1.<payload>``, base64url, made with the licence key whose public half is
-``NGOME_LICENCE_PUBLIC_KEY``. Only "valid until" leaves this module: the account id in the
-payload is dropped, never stored and never logged.
+``NGOME_LICENCE_PUBLIC_KEY``.
+
+Two things leave this module: "valid until", and a keyed digest of the licence, which is how
+the spaces one licence holds are counted (decision 0038). The digest is HMAC-SHA256 over the
+signed text ``pclic.1.<payload>``, which only the licence key can make, so one licence has
+exactly one digest however its signature is spelled. Its key is the server's (derived from
+``NGOME_CONTACT_PEPPER``), so the digest cannot be worked out from a licence without it. The
+account id in the payload is not used for it: the server holds account ids, and a digest of
+one would link a space to an account. The licence itself and its payload are never stored
+and never logged.
 
 ``ngome-licence-key`` makes a key pair and mints licences for testing::
 
@@ -24,6 +32,8 @@ from it or from ``NGOME_LICENCE_SIGNING_SEED``. It is never printed.
 import argparse
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -47,12 +57,18 @@ _DAY_MS = 24 * 60 * 60_000
 LicenceProblem = Literal["malformed", "signature", "expired", "feature", "no_key"]
 
 
+# What the digest of a licence is labelled with, so the key it shares serves nothing else.
+_DIGEST_LABEL = b"sync-licence\x1f"
+
+
 @dataclass(frozen=True, slots=True)
 class LicenceResult:
-    """``valid_until`` (milliseconds) when the licence is good, else ``why`` it is not."""
+    """``valid_until`` (milliseconds) and the licence's keyed ``digest`` when it is good,
+    else ``why`` it is not."""
 
     valid_until: int | None = None
     why: LicenceProblem | None = None
+    digest: bytes | None = None
 
     @property
     def ok(self) -> bool:
@@ -75,18 +91,22 @@ def _no_constants(_name: str) -> None:
 
 
 class Ed25519LicenceVerifier:
-    """Checks a licence against our public key (base64url of its 32 bytes)."""
+    """Checks a licence against our public key (base64url of its 32 bytes), and gives its
+    digest under ``digest_key``."""
 
-    def __init__(self, public_key: str | None) -> None:
+    def __init__(self, public_key: str | None, *, digest_key: bytes) -> None:
         self._public_key = public_key or None
+        self._digest_key = digest_key
 
     def verify(self, token: object, now_ms: int) -> LicenceResult:
         try:
-            return LicenceResult(valid_until=self._valid_until(token, now_ms))
+            valid_until, signed = self._valid_until(token, now_ms)
         except _RefusedLicenceError as refused:
             return LicenceResult(why=refused.why)
+        digest = hmac.new(self._digest_key, _DIGEST_LABEL + signed, hashlib.sha256).digest()
+        return LicenceResult(valid_until=valid_until, digest=digest)
 
-    def _valid_until(self, token: object, now_ms: int) -> int:
+    def _valid_until(self, token: object, now_ms: int) -> tuple[int, bytes]:
         # No key configured: refuse every licence rather than accept any.
         if self._public_key is None:
             raise _RefusedLicenceError("no_key")
@@ -112,7 +132,7 @@ class Ed25519LicenceVerifier:
             raise _RefusedLicenceError("feature")
         if expires <= now_ms:
             raise _RefusedLicenceError("expired")
-        return expires
+        return expires, signed
 
 
 def _whole_number(value: Any) -> int | None:
