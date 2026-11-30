@@ -2,6 +2,20 @@
 
 All notable changes to the server are listed here. Versions follow [semantic versioning](https://semver.org); until 1.0 a minor version may change the API.
 
+## [0.3.0](https://github.com/pesaclarity/pesaclarity-backend/compare/v0.2.0...v0.3.0) (2026-11-29)
+
+
+### Features
+
+* add group sync server for shared spaces on celld ([ca76ae5](https://github.com/pesaclarity/pesaclarity-backend/commit/ca76ae53c24d9c88fc9a15b59b3be2c2c0f0dc6d))
+* **sync:** serve group sync from the backend ([96638c6](https://github.com/pesaclarity/pesaclarity-backend/commit/96638c683181e23dbdd12a73da733221cf94232e))
+
+
+### Fixes
+
+* **auth:** answer a refresh again when its answer never reached the phone ([65d4cf9](https://github.com/pesaclarity/pesaclarity-backend/commit/65d4cf97a56e346911afc0d383af94dbfdac957d))
+* **logging:** keep Uvicorn's WebSocket handshake lines out of the logs ([d531be6](https://github.com/pesaclarity/pesaclarity-backend/commit/d531be6d736439da48912d117a04d47f442df1f5))
+
 ## [0.2.0](https://github.com/pesaclarity/pesaclarity-backend/compare/v0.1.0...v0.2.0) (2026-11-21)
 
 
