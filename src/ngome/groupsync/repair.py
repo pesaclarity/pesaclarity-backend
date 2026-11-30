@@ -5,7 +5,8 @@ answers with a server error and logs ``sync.error`` with ``kind=ObjectMissingErr
 time that member's phone syncs. That is for a person to look at, because the usual cause is
 not a lost object but the server reading another store than the one the batches were
 written to. ``ngome-purge lost-batches`` counts them; with ``--drop`` it deletes their rows,
-after which the member's phone carries on from the next batch.
+after which the member's phone carries on from the next batch, and its next pull says it
+missed updates (``missed``), as for a batch retention drops for an absent member.
 """
 
 from dataclasses import dataclass
@@ -14,7 +15,9 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ngome.core.logging import get_logger
-from ngome.groupsync.models import SyncBatch
+from ngome.groupsync.models import SyncBatch, SyncMember, SyncSpace
+from ngome.groupsync.retention import BatchRow
+from ngome.groupsync.service import note_missed, uncount
 from ngome.vault.storage import BlobNotFoundError, BlobStore
 
 log = get_logger(__name__)
@@ -82,12 +85,62 @@ async def lost_batches(
         if 2 * len(lost) > checked and not even_if_most:
             log.error("sync.lost_batches", checked=checked, lost=len(lost), dropped=0)
             raise WrongStoreError
-        for start in range(0, len(lost), _PAGE):
-            await session.execute(
-                delete(SyncBatch).where(SyncBatch.object_key.in_(lost[start : start + _PAGE]))
-            )
-        await session.commit()
-        dropped = len(lost)
+        dropped = await _drop(session, lost)
     result = LostBatches(checked=checked, lost=len(lost), dropped=dropped)
     log.info("sync.lost_batches", checked=checked, lost=len(lost), dropped=dropped)
     return result
+
+
+async def _drop(session: AsyncSession, lost: list[str]) -> int:
+    """Delete the rows of these objects one space at a time, under the space's lock: off
+    what the space stores, and noted as missed by the members who had not pulled them."""
+    by_space: dict[str, list[str]] = {}
+    for start in range(0, len(lost), _PAGE):
+        rows = await session.execute(
+            select(SyncBatch.space_id, SyncBatch.object_key).where(
+                SyncBatch.object_key.in_(lost[start : start + _PAGE])
+            )
+        )
+        for row in rows:
+            by_space.setdefault(row.space_id, []).append(row.object_key)
+    await session.commit()
+    dropped = 0
+    for space_id, keys in sorted(by_space.items()):
+        locked = await session.scalar(
+            select(SyncSpace.id).where(SyncSpace.id == space_id).with_for_update()
+        )
+        if locked is None:  # deleted meanwhile, with its rows
+            await session.rollback()
+            continue
+        acked = {
+            row.key: row.acked
+            for row in await session.execute(
+                select(SyncMember.key, SyncMember.acked).where(SyncMember.space_id == space_id)
+            )
+        }
+        gone: list[BatchRow] = []
+        size = 0
+        for start in range(0, len(keys), _PAGE):
+            rows = await session.execute(
+                delete(SyncBatch)
+                .where(
+                    SyncBatch.space_id == space_id,
+                    SyncBatch.object_key.in_(keys[start : start + _PAGE]),
+                )
+                .returning(
+                    SyncBatch.cursor,
+                    SyncBatch.batch_id,
+                    SyncBatch.author,
+                    SyncBatch.recipient,
+                    SyncBatch.at,
+                    SyncBatch.size,
+                )
+            )
+            for row in rows:
+                gone.append(BatchRow(row.cursor, row.batch_id, row.author, row.recipient, row.at))
+                size += row.size
+        await uncount(session, space_id, len(gone), size)
+        await note_missed(session, space_id, gone, acked)
+        await session.commit()
+        dropped += len(gone)
+    return dropped

@@ -18,11 +18,34 @@ from ngome.vault.models import OBJECT_KEY_LENGTH
 # base64url of a SHA-256.
 HASH_LENGTH = 43
 NONCE_DIGEST_BYTES = 32
+LICENCE_DIGEST_BYTES = 32
+
+
+class SyncLicence(Base):
+    """One owner's licence, as the count of spaces it holds (decision 0038).
+
+    Kept as a keyed digest only (:class:`ngome.groupsync.licence.Ed25519LicenceVerifier`):
+    never the licence, its payload or the account id in it. Every space made or renewed with
+    the same licence carries the same digest, which is what links one owner's spaces to each
+    other; the key is the server's, so the digest cannot be worked out from a licence without
+    it. The row is also what a new space waits on (``SELECT ... FOR UPDATE``), so two spaces
+    made at once with one licence are counted one after the other. It goes once the licence
+    has run out and no space holds it.
+    """
+
+    __tablename__ = "sync_licences"
+
+    digest: Mapped[bytes] = mapped_column(LargeBinary(LICENCE_DIGEST_BYTES), primary_key=True)
+    spaces: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # The latest "valid until" of the licence seen here: no space can be made or renewed
+    # with it after that, so the purge may then drop a row no space holds.
+    valid_until: Mapped[int] = mapped_column(BigInteger)
 
 
 class SyncSpace(Base):
-    """One shared space: its owner's key, how long the owner's licence lasts, and the range
-    of cursors it has given to batches. Only "valid until" is kept from the licence."""
+    """One shared space: its owner's key, how long the owner's licence lasts, the range of
+    cursors it has given to batches, and what it stores. Of the licence only "valid until"
+    and its keyed digest are kept."""
 
     __tablename__ = "sync_spaces"
 
@@ -36,6 +59,16 @@ class SyncSpace(Base):
     # Starts at ``first_cursor`` and is raised by one, under a row lock, for each new batch:
     # cursors are never reused, and a lower cursor is always committed before a higher one.
     last_cursor: Mapped[int] = mapped_column(BigInteger)
+    # The licence that gave it its "valid until", as its digest (``sync_licences``; no
+    # foreign key, and the purge drops no licence row a space holds). None only for a space
+    # made before spaces were counted; renewing gives it one.
+    licence: Mapped[bytes | None] = mapped_column(
+        LargeBinary(LICENCE_DIGEST_BYTES), nullable=True, index=True
+    )
+    # How many batches it stores and their padded bytes, changed with each batch under the
+    # space's row lock, so a push is checked against the caps without counting anything.
+    stored_batches: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    stored_bytes: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
 
 
 class SyncMember(Base):
@@ -51,6 +84,14 @@ class SyncMember(Base):
     # The cursor they say they hold everything up to (the highest ``since`` they pulled
     # from). Retention counts on it.
     acked: Mapped[int] = mapped_column(BigInteger)
+    # The day of their latest pull, as the time its day began (UTC), so no more than the
+    # day is known. 0 until they pull: they then count as seen when they were added. A
+    # member not seen for long enough is absent, and retention stops keeping batches for
+    # them.
+    pulled_on: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    # The highest cursor of a batch for them that retention dropped before they had pulled
+    # it, or 0. A pull from below it says they missed updates.
+    missed_upto: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
 
 
 class SyncBatch(Base):
