@@ -2662,8 +2662,8 @@ def _small_order_encodings() -> list[bytes]:
     for y in (0, 1, _P - 1, order_eight, _P - order_eight):
         for spelt in (y, y + _P):  # the second is the same y, not reduced
             if spelt < 2**255:
-                for sign in (0, 1):
-                    encodings.append((spelt | sign << 255).to_bytes(32, "little"))
+                for sign_bit in (0, 1):
+                    encodings.append((spelt | sign_bit << 255).to_bytes(32, "little"))
     return encodings
 
 
